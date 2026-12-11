@@ -8,8 +8,13 @@ from typing import Any
 
 import pytest
 
-from content_server_mcp.errors import CapabilityUnsupported, PermissionDenied
+from content_server_mcp.errors import (
+    CapabilityUnsupported,
+    PermissionDenied,
+    RenditionMissing,
+)
 from content_server_mcp.simulator import SimulatorServer
+from content_server_mcp.simulator.server import AclEntry, Repository
 
 pytestmark = pytest.mark.sim
 
@@ -215,3 +220,105 @@ def test_sync_now_is_bounded(service: Any) -> None:
     result = service.sync_now(mode="incremental", max_seconds=30)
     assert result["ok"] is True
     assert result["pass"]["mode"] in {"incremental", "full"}
+
+
+# ---- renditions: no assumed type, no invented 404 -------------------------
+
+
+def test_fetch_rendition_uses_the_type_the_rendition_list_reports(service: Any) -> None:
+    """Without a type, the download takes one the server listed - never a guess."""
+    listed = [item["rendition_type"] for item in service.list_renditions(3001)["renditions"]]
+    result = service.fetch_rendition(3001)
+    assert result["rendition"]["rendition_type"] == listed[0]
+    assert "rendition list" in result["rendition_type_source"]
+
+
+def test_a_document_without_a_pdf_is_downloadable_by_its_own_type(
+    service: Any, repository: Repository
+) -> None:
+    """A pdf rendition is an example in the docs, not a default on the server."""
+    version = repository.nodes[3005].versions[-1]
+    version.renditions = {"thumb": ("image/png", b"\x89PNG\r\n\x1a\n thumbnail")}
+
+    assert [item["rendition_type"] for item in service.list_renditions(3005)["renditions"]] == [
+        "thumb"
+    ]
+    result = service.fetch_rendition(3005, rendition_type="thumb")
+    assert result["rendition"]["mime_type"] == "image/png"
+    assert result["rendition"]["path"].endswith(".png")
+
+    with pytest.raises(RenditionMissing):
+        service.fetch_rendition(3005, rendition_type="pdf")
+
+
+def test_a_missing_rendition_is_not_reported_as_not_found(service: Any) -> None:
+    """26.4 answers a missing rendition with a generic 500 and no 404."""
+    with pytest.raises(RenditionMissing) as excinfo:
+        service.fetch_rendition(3001, rendition_type="docx")
+    error = excinfo.value
+    assert error.code == "rendition_missing"
+    assert error.retryable is False
+    assert error.details["status"] == 500
+    assert error.details["rendition_type"] == "docx"
+    assert "cs_list_renditions" in (error.hint or "")
+
+
+def test_a_version_with_no_renditions_says_so(service: Any, repository: Repository) -> None:
+    repository.nodes[3005].versions[-1].renditions = {}
+    with pytest.raises(RenditionMissing) as excinfo:
+        service.fetch_rendition(3005)
+    assert "no renditions" in excinfo.value.message
+
+
+def test_mirror_rendition_download_requires_see_contents_not_see(
+    mirrored_service: Callable[..., Any], repository: Repository
+) -> None:
+    """See reveals that an item exists; only see_contents may return its bytes."""
+    repository.nodes[3005].acl = (
+        AclEntry("Administrators", "group", ("see", "see_contents", "edit_attributes")),
+        AclEntry("Engineering", "group", ("see",)),
+    )
+    bob = mirrored_service("bob", groups="Engineering")
+    bob.sync.run(mode="full")
+
+    # Metadata is still visible: that is exactly what "see" grants.
+    assert bob.get_node(3005)["node"]["id"] == 3005
+
+    with pytest.raises(PermissionDenied) as listing:
+        bob.list_renditions(3005)
+    assert "see_contents" in listing.value.message
+
+    with pytest.raises(PermissionDenied) as download:
+        bob.fetch_rendition(3005, rendition_type="pdf")
+    assert "see_contents" in download.value.message
+
+
+# ---- audit event type labels ---------------------------------------------
+
+
+def test_audit_event_labels_are_optional_and_never_replace_the_integer(service: Any) -> None:
+    plain = service.audit(3001)
+    assert "event_type_labels" not in plain
+    assert all("event_type_label" not in event for event in plain["events"])
+    assert all(isinstance(event["event_type"], int) for event in plain["events"])
+
+    labelled = service.audit(3001, include_labels=True)
+    assert labelled["event_type_labels"].startswith("advisory")
+    by_code = {event["event_type"]: event for event in labelled["events"]}
+    # 1 is "create" in the administration guide's table; the integer stays.
+    assert by_code[1]["event_type_label"] == "create"
+    assert all(isinstance(code, int) for code in by_code)
+
+
+def test_an_unlisted_audit_code_gets_no_label_and_keeps_its_integer() -> None:
+    from content_server_mcp.audit_labels import AUDIT_EVENT_LABELS, label_for
+    from content_server_mcp.models import AuditEvent
+
+    assert AUDIT_EVENT_LABELS[11] == "version_added"
+    assert label_for(3) is None
+    assert label_for(9999) is None
+    assert label_for(None) is None
+
+    event = AuditEvent(node_id=1, event_type=3, occurred_at="2026-01-01")
+    assert "event_type_label" not in event.to_dict(include_label=True)
+    assert event.to_dict(include_label=True)["event_type"] == 3

@@ -52,6 +52,8 @@ from .errors import (
     ConnectorError,
     NotFound,
     ProtocolError,
+    RenditionMissing,
+    UpstreamUnavailable,
 )
 from .models import (
     AuditEvent,
@@ -718,15 +720,39 @@ class ContentServerClient:
         version_number: int = 0,
         cache_dir: str | None = None,
     ) -> RenditionFile:
-        """Stream one rendition to the cache directory with a byte cap."""
+        """Stream one rendition to the cache directory with a byte cap.
+
+        ``rendition_type`` is whatever the rendition list returned for this
+        version: the specification treats it as a free string, separate from the
+        file extension and MIME type, and publishes no factory-default list, so
+        this method never assumes one exists.
+
+        A 500 on this path is read as "no such rendition". The published 26.4
+        operation documents a generic 500 ("Unable to get node rendition") and no
+        404 for a rendition that is not there, and a 500 carries no rendition
+        bytes, so the two cases are told apart by status: 500 -> missing
+        rendition, 502/503/504 -> still an outage and still retryable.
+        """
         target_dir = Path(cache_dir or self.settings.rendition_cache_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         params = [("rendition_type", rendition_type)]
-        response = self.transport.get_stream(
-            rendition_content_path(self.endpoints, node_id, version_number),
-            params=params,
-            max_bytes=self.settings.rendition_max_bytes,
-        )
+        try:
+            response = self.transport.get_stream(
+                rendition_content_path(self.endpoints, node_id, version_number),
+                params=params,
+                max_bytes=self.settings.rendition_max_bytes,
+            )
+        except UpstreamUnavailable as exc:
+            status = _as_int(exc.details.get("status")) if exc.details else None
+            if status != 500:
+                raise
+            raise RenditionMissing(
+                node_id,
+                version_number=version_number,
+                rendition_type=rendition_type,
+                status=status,
+                upstream=exc.message,
+            ) from exc
         mime_type = response.headers.get("content-type", "").split(";")[0].strip() or None
         allowed = self.settings.rendition_mime_allowlist
         if mime_type and allowed and not any(mime_type.startswith(prefix) for prefix in allowed):

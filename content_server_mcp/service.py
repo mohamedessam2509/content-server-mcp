@@ -19,7 +19,7 @@ from typing import Any
 
 from .client import ContentServerClient
 from .config import Identity, Settings
-from .errors import ConnectorError, PermissionDenied
+from .errors import ConnectorError, PermissionDenied, RenditionMissing
 from .health import HealthService
 from .models import Node, NodeVersion
 from .permissions import SEE, SEE_CONTENTS, PermissionMirror, acl_age_seconds
@@ -90,6 +90,13 @@ class ConnectorService:
         return fresh, 0.0
 
     def _gate(self, node_id: int, *, require: str = SEE) -> None:
+        """Refuse a call the mirrored identity may not make.
+
+        ``see`` answers "may this identity know the node exists"; anything that
+        hands back bytes - a rendition list, a rendition download - passes
+        ``see_contents`` instead, because Content Server defines See as seeing the
+        item's name and See Contents as opening or downloading it.
+        """
         if not self.mirror.enabled:
             return
         entries, age = self._acl_for(node_id)
@@ -181,14 +188,34 @@ class ConnectorService:
         }
 
     def fetch_rendition(
-        self, node_id: int, *, rendition_type: str, version: int | None = None
+        self, node_id: int, *, rendition_type: str | None = None, version: int | None = None
     ) -> dict[str, Any]:
+        """Download one rendition, gated on ``see_contents``.
+
+        Two rules, both from what the documents actually say:
+
+        * **``see_contents``, not ``see``.** See reveals that an item exists; See
+          Contents is what opens or downloads it. A download path that accepted
+          ``see`` would hand out bytes to an identity that may only know the item
+          is there.
+        * **No assumed rendition type.** No document publishes a factory-default
+          list of ``rendition_type`` values, and a document need not have a PDF,
+          so when the caller names no type the first type the rendition list
+          returns is used and reported back with ``rendition_type_source``.
+          Nothing here defaults to ``"pdf"``.
+        """
         self._gate(node_id, require=SEE_CONTENTS)
         resolved = self._resolve_version(node_id, version)
+        from_list = not rendition_type
+        if not rendition_type:
+            rendition_type = self._first_rendition_type(node_id, resolved)
         file = self.client.download_rendition(
             node_id, rendition_type=rendition_type, version_number=resolved
         )
-        return {"ok": True, "rendition": file.to_dict()}
+        payload: dict[str, Any] = {"ok": True, "rendition": file.to_dict()}
+        if from_list:
+            payload["rendition_type_source"] = "rendition list (no type was requested)"
+        return payload
 
     def permissions(self, node_id: int) -> dict[str, Any]:
         """Effective rights for the acting identity, plus the raw mirrored ACL.
@@ -289,17 +316,38 @@ class ConnectorService:
         since: str | None = None,
         until: str | None = None,
         limit: int = 100,
+        include_labels: bool = False,
     ) -> dict[str, Any]:
+        """Audit rows for a node.
+
+        ``event_type`` stays the integer Content Server sent. ``include_labels``
+        adds an advisory ``event_type_label`` for the codes the OpenText
+        administration guide names; unlisted codes keep the integer and get no
+        label (see :mod:`content_server_mcp.audit_labels`).
+        """
         self._gate(node_id)
         events = self.client.audit_events(node_id, since=since, until=until, limit=limit)
-        return {
+        payload: dict[str, Any] = {
             "ok": True,
             "node_id": node_id,
-            "events": [event.to_dict() for event in events],
+            "events": [event.to_dict(include_label=include_labels) for event in events],
             "count": len(events),
         }
+        if include_labels:
+            payload["event_type_labels"] = (
+                "advisory: from the OpenText administration guide, not a 26.4 enum; "
+                "unlisted codes keep the integer and get no label"
+            )
+        return payload
 
     # ---- helpers ------------------------------------------------------
+
+    def _first_rendition_type(self, node_id: int, version: int) -> str:
+        """The first ``rendition_type`` the rendition list reports for a version."""
+        renditions = self.client.list_renditions(node_id, version)
+        if not renditions:
+            raise RenditionMissing(node_id, version_number=version)
+        return renditions[0].rendition_type
 
     def _resolve_version(self, node_id: int, version: int | None) -> int:
         if version is not None and version > 0:

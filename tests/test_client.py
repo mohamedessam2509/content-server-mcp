@@ -16,7 +16,13 @@ from content_server_mcp.client import (
     unwrap,
 )
 from content_server_mcp.config import Settings
-from content_server_mcp.errors import CapabilityUnsupported, ProtocolError
+from content_server_mcp.errors import (
+    CapabilityUnsupported,
+    ConnectorError,
+    ProtocolError,
+    RenditionMissing,
+    UpstreamUnavailable,
+)
 from content_server_mcp.simulator import PASSWORD
 from content_server_mcp.transport import Response
 
@@ -612,3 +618,56 @@ def test_audit_date_filters_are_dates_not_timestamps() -> None:
     params = dict(transport.calls[0][2]["params"])
     assert params["where_audit_date_start"] == "2026-01-01"
     assert params["where_audit_date_end"] == "2026-01-31"
+
+
+def test_a_500_on_rendition_content_is_a_missing_rendition(tmp_path: Any) -> None:
+    """The product reports an absent rendition as a generic 500, not a 404.
+
+    The distinction matters to an agent: "there is no such rendition, list them"
+    and "the server is broken, check health" are different next steps, and only
+    the second is worth retrying.
+    """
+
+    class FailingTransport(FakeTransport):
+        def __init__(self, error: ConnectorError) -> None:
+            super().__init__([])
+            self.error = error
+
+        def get_stream(self, path: str, **kwargs: Any) -> Response:
+            raise self.error
+
+    client, _ = make_client([])
+    client.transport = FailingTransport(  # type: ignore[assignment]
+        UpstreamUnavailable(
+            "Content Server returned 500: Unable to get node rendition",
+            details={"status": 500},
+        )
+    )
+    with pytest.raises(RenditionMissing) as excinfo:
+        client.download_rendition(
+            3001, rendition_type="pdf", version_number=2, cache_dir=str(tmp_path)
+        )
+    assert excinfo.value.code == "rendition_missing"
+    assert excinfo.value.retryable is False
+    assert excinfo.value.details == {
+        "node_id": 3001,
+        "version_number": 2,
+        "rendition_type": "pdf",
+        "status": 500,
+        "upstream": "Content Server returned 500: Unable to get node rendition",
+    }
+
+
+def test_a_503_on_rendition_content_stays_an_outage(tmp_path: Any) -> None:
+    """Only a 500 means "no such rendition"; a 503 is still the server failing."""
+
+    class FailingTransport(FakeTransport):
+        def get_stream(self, path: str, **kwargs: Any) -> Response:
+            raise UpstreamUnavailable("Content Server returned 503", details={"status": 503})
+
+    client, _ = make_client([])
+    client.transport = FailingTransport([])  # type: ignore[assignment]
+    with pytest.raises(UpstreamUnavailable):
+        client.download_rendition(
+            3001, rendition_type="pdf", version_number=2, cache_dir=str(tmp_path)
+        )

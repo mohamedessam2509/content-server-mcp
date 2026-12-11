@@ -13,7 +13,7 @@ Every tool returns a dict. Failures are values, not protocol errors:
 Error codes: `config_error`, `protocol_error`, `not_found`, `upstream_forbidden`,
 `upstream_auth_failed`, `upstream_unavailable`, `upstream_timeout`,
 `rate_limited`, `permission_denied`, `identity_unresolved`, `sync_busy`,
-`capability_unsupported`, `read_only_violation`.
+`capability_unsupported`, `rendition_missing`, `read_only_violation`.
 
 ---
 
@@ -38,6 +38,12 @@ cannot bind to one branch and leave the other searching the whole repository.
 
 Returns `nodes[]`, `page`, `limit`, `total`, `has_more`, `next_page`, `source:
 "upstream"`, and in mirror mode `filtered_out`.
+
+`filtered_out` is the point worth understanding: Content Server filters search
+rows by the permissions of the identity the connector authenticates as. In
+passthrough mode that is the caller, so the server's answer is the answer. In
+mirror mode it is a service identity that can read the mirrored subtree, so the
+connector drops the rows the mirrored identity may not see and counts them.
 
 ## `cs_local_search`
 
@@ -72,14 +78,24 @@ exact answer.
 `node_id`, optional `version` (latest when omitted) → `version` and
 `renditions[]` with `rendition_type`, `mime_type`, `size`, `created_at`.
 
-Requires `see_contents` in mirror mode.
+Requires `see_contents` in mirror mode: a rendition list is about a document's
+content, not about whether it exists. There is no published list of default
+rendition types and a document need not have a PDF, so read the types here rather
+than assuming one.
 
 ## `cs_fetch_rendition`
 
-`node_id`, `rendition_type` (e.g. `pdf`, `thumb`), optional `version`.
+`node_id`, optional `rendition_type`, optional `version`.
 
 Downloads to `CSM_RENDITION_CACHE_DIR` and returns `path`, `mime_type`, `bytes`,
-`sha256`. Refuses a body above `CSM_RENDITION_MAX_BYTES` and a mime type outside
+`sha256`. Requires `see_contents` in mirror mode. Omit `rendition_type` and the
+first type the rendition list reports is used, with `rendition_type_source`
+saying so; nothing defaults to `pdf`.
+
+A version without that rendition is `rendition_missing` (not `not_found`): 26.4
+answers an absent rendition with a generic 500 and no 404, so the connector reads
+that 500 as "no such rendition" and leaves 502/503/504 as `upstream_unavailable`.
+Refuses a body above `CSM_RENDITION_MAX_BYTES` and a mime type outside
 `CSM_RENDITION_MIME_ALLOWLIST` with `capability_unsupported` - a cap that is
 enforced mid-stream, so a lying `Content-Length` does not help.
 
@@ -92,9 +108,17 @@ decides and a local guess would be misleading.
 
 ## `cs_audit`
 
-`node_id`, `since`, `until` (ISO timestamps), `limit` → `events[]` with
-`event_type`, `occurred_at`, `user`, `version_number`. `capability_unsupported`
-when auditing is off.
+`node_id`, `since`, `until` (ISO timestamps), `limit`, `include_labels` →
+`events[]` with `event_type`, `occurred_at`, `user`, `version_number`.
+`capability_unsupported` when auditing is off.
+
+`event_type` is the integer Content Server sent and is the value to filter or
+compare on; 26.4 publishes no enum for it. `include_labels: true` adds an
+advisory `event_type_label` for the codes the OpenText administration guide names
+(1 create, 2 delete, 4 copy, 5 rename, 9 permissions changed, 11 version added,
+12 version deleted, 16 rendition created, 17 rendition deleted). An unlisted code
+keeps its integer and gets no label, and the response says the labels are
+advisory.
 
 ## `cs_changes`
 

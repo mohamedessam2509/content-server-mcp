@@ -121,3 +121,26 @@ def test_mirror_mode_tool_refusal(mirrored_service: Callable[..., Any]) -> None:
     assert payload["ok"] is False
     assert payload["error"]["code"] == "permission_denied"
     assert "Salary" not in json.dumps(payload)
+
+
+def test_rendition_tool_can_take_its_type_from_the_rendition_list(service: Any) -> None:
+    server = build_server(service)
+    payload = call(server, "cs_fetch_rendition", {"node_id": 3001})
+    assert payload["ok"] is True
+    assert "rendition list" in payload["rendition_type_source"]
+
+
+def test_missing_rendition_is_a_named_tool_error(service: Any) -> None:
+    server = build_server(service)
+    payload = call(server, "cs_fetch_rendition", {"node_id": 3001, "rendition_type": "docx"})
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "rendition_missing"
+    assert payload["error"]["retryable"] is False
+
+
+def test_audit_tool_labels_are_opt_in(service: Any) -> None:
+    server = build_server(service)
+    plain = call(server, "cs_audit", {"node_id": 3001, "limit": 5})
+    assert all("event_type_label" not in event for event in plain["events"])
+    labelled = call(server, "cs_audit", {"node_id": 3001, "limit": 5, "include_labels": True})
+    assert any(event.get("event_type_label") == "create" for event in labelled["events"])

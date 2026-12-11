@@ -36,10 +36,62 @@ awkward:
 | --- | --- |
 | No identity → refuses to start (`ConfigError`) | evaluating an ACL for "whoever" is meaningless |
 | Missing ACL entry → deny | absence of evidence is not permission |
-| `see` to know a node exists, `see_contents` to read a rendition | Content Server's own two-level visibility rule |
+| `see` to know a node exists, `see_contents` to list or download a rendition | Content Server's own two-level visibility rule |
 | ACL older than the freshness bound → deny | a stale mirror must fail closed, not open |
 | Empty group list → group entries never match | see below |
 | Search results filtered locally, `filtered_out` counted | the service account can see everything upstream |
+
+## Search is filtered by Content Server, by the identity you authenticate as
+
+Content Server applies permissions to search on the server side. The *Search
+Administration Guide* ("Defining Search Results Counts") has an administrator
+configure how many extra search results Content Server checks permissions for,
+which only makes sense because the check happens before rows are returned; the
+guide distinguishes the rows a user can see from an unpermissioned count and
+documents an administrator bypass. The 26.4 REST specification does not restate
+the row-filtering rule for `POST /v2/search` - it only reserves user
+impersonation for system administrators - so the filtering is a product
+behaviour the REST document assumes rather than describes.
+
+Two consequences, and they are the whole reason this section exists:
+
+1. **There is no client-side ACL step to reproduce.** Search results are already
+   the ones the searching identity may see. The connector does not re-implement
+   that filter in passthrough mode, and it could not do so faithfully.
+2. **A privileged service identity changes what search returns.** In mirror mode
+   the connector authenticates as an account that can read the whole mirrored
+   subtree, so `cs_search` gets everything that account can see. Content Server
+   has no idea which identity is being mirrored, so **the connector's gate is the
+   only thing standing between the service account's visibility and the caller**.
+   `cs_search` therefore drops each node the mirrored identity may not see and
+   reports the number it dropped as `filtered_out`.
+
+If results must reflect the caller's own rights, search as the caller
+(`passthrough`). Mirror mode is for one connector serving several identities, and
+the price of that is that the gate has to be right.
+
+## See and See Contents: why a download needs the second one
+
+The *System Administration Guide* (§2.3) defines See as seeing the item's name
+and See Contents as opening or downloading the item. That is the product-level
+basis for the connector's rule:
+
+| Tool | Right required in mirror mode | Why |
+| --- | --- | --- |
+| `cs_get_node`, `cs_list_children`, `cs_list_versions`, `cs_audit` | `see` | metadata only: the node exists and what it is called |
+| `cs_list_renditions` | `see_contents` | the list is about the document's content, not its existence |
+| `cs_fetch_rendition` | `see_contents` | this returns bytes |
+
+A `see`-only identity is a real case - it can see that a document exists without
+being allowed to open it - and a gate that accepted `see` on the download path
+would hand out exactly the bytes that right withholds. `tests/test_service.py`
+covers it end to end: a node whose ACL grants a group `see` and nothing else
+answers `cs_get_node`, and refuses `cs_list_renditions` and `cs_fetch_rendition`.
+
+What is **not** in the documents: an endpoint-level permission declaration for
+the rendition content GET, or an exact minimum right for every field
+`GET /v2/nodes/{id}` returns. The rule above follows the product's own definition
+of the two rights, and mirror mode fails closed when an entry grants neither.
 
 ## Group ACLs, and why the connector will not borrow them
 
@@ -118,6 +170,16 @@ carried through in `cs_permissions` but is not needed by a read-only connector.
 - **Row-level conditions** (dynamic permissions) are not evaluated; a dynamic
   entry that grants `see` would be mirrored as a plain grant. This is the main
   reason passthrough remains the default and the recommended mode.
+- **The effective-rights rule when ACL entries overlap** on one node (owner,
+  group, public and custom entries at once) is not documented anywhere this
+  project could verify: precedence and exceptions are undefined. The mirror
+  unions the rights of every entry that matches the identity, which is the
+  reading that cannot over-grant on a single entry and is the one the tests pin
+  down. If your site relies on a documented precedence rule, use passthrough.
+- **Administrator bypass in search.** The search administration guide documents
+  an administrator configuration that checks permissions for a bounded number of
+  extra rows. That is a server-side setting; the connector neither reads nor
+  changes it, and it does not weaken the connector's own gate.
 
 ## Testing this
 

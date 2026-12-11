@@ -16,7 +16,9 @@ They are marked **Needs a live check** where they come up:
 | Which rendition-list envelope does your build send? | §7 | all three documented shapes are read, the shape is logged |
 | Does a modified-date LQL clause filter, and in which form? | §6 | closed window, deduplicated, cursor not advanced on an unreadable answer |
 | Is a member's group list complete, given there is no paging block? | §3 | paged until a short page, `groups_complete` reported |
-| What do the integer `event_type` values mean? | §9 | passed through as integers, never mapped to names |
+| What do the integer `event_type` values mean? | §9 | integers passed through; the administration guide's IDs are offered as optional labels only |
+| Which `rendition_type` values does your build store, and does an absent one really answer 500? | §7 | the list is read, never assumed; a 500 is reported as `rendition_missing` |
+| Which context path serves REST on your site? | §1 | taken from `CSM_BASE_URL`, never hard-coded |
 
 Walk it in order against a non-production instance with a couple of documents.
 Budget 30-45 minutes. Each step is one `curl`; each failure names the one line
@@ -41,6 +43,15 @@ curl -s -o /dev/null -w '%{http_code}\n' "$CS/api/v1/auth"
 `/otcs/llisapi.dll`, or whatever your administrator uses. This is the most common
 setup mistake, which is why `CSM_BASE_URL` refuses a value ending in `/api`.
 
+The path is site specific and nothing in this connector hard-codes it. The
+documented shapes are `https://<host>/OTCS/cs.exe` for the default IIS alias,
+`https://<host>/otcs/cs` for the Linux/Tomcat example in the installation guide,
+and `livelink` as the Linux installer's default CGI alias. REST is served through
+the site's configured HTTP(S) listener - normally 80/443 or whatever port that
+listener uses; **2099 is the Content Server service port, not the HTTP API port**,
+so a `2099` in your base URL is almost always a wrong turn. No separate REST
+module, enable switch or dedicated API port is documented.
+
 ## 2. Authentication
 
 ```bash
@@ -59,8 +70,10 @@ use `CSM_AUTH_MODE=otds_ticket`. If a proxy insists on Basic, use
 
 **Confirmed from the specification:** the form fields, the response field and
 the failure codes (400 invalid value, 401 invalid credentials, 500 missing
-argument). **Needs a live check:** whether your deployment also requires a
-`domain`.
+argument). The Implementation Notes document OTDS as an **alternative**, not a
+requirement: an `OTCSTicket` from `POST /api/v1/auth` is the documented route, and
+the 26.4 specification declares no `OTDSTicket` header scheme. **Needs a live
+check:** whether your deployment also requires a `domain`.
 
 ## 3. Identity and groups
 
@@ -174,7 +187,7 @@ If (2) or (3) misbehave, everything except the affected tool still works, and th
 fix is in `lql_where()` in `client.py` (or in `CSM_SYNC_DELTA_WHERE` for the
 delta window).
 
-## 7. Versions and renditions## 7. Versions and renditions
+## 7. Versions and renditions
 
 ```bash
 curl -s -H "OTCSTicket: $TICKET" "$CS/api/v2/nodes/3001/versions?order=asc&page=1&limit=100" | head -c 800
@@ -199,6 +212,20 @@ read and the shape is logged at debug level. The content call **requires**
 Check the content type header is what the allowlist expects
 (`application/pdf`), and that the file is a real PDF. If your renditions come back
 as `application/octet-stream`, add that to `CSM_RENDITION_MIME_ALLOWLIST`.
+
+**No factory-default rendition list is published**, so list the types your build
+stores before asking for one - and check what an absent type answers, because the
+specification documents a generic 500 and no 404:
+
+```bash
+curl -s -H "OTCSTicket: $TICKET" -o /dev/null -w '%{http_code}\n' \
+  "$CS/api/v2/nodes/3001/versions/2/renditions/content?rendition_type=docx"
+```
+
+`500` is the documented answer, and the connector reports it as
+`rendition_missing` rather than as an outage. If your build sends `404` instead,
+the connector's `not_found` is what an agent sees: note it here, because the two
+lead an agent to different next steps.
 
 ## 8. Permissions
 
@@ -250,7 +277,12 @@ date filters are `format: date` (`YYYY-MM-DD`), not timestamps.
 
 **Needs a live check:** the integer `event_type` values, since the specification
 does not publish the enum. The connector passes them through as integers rather
-than guessing names.
+than guessing names. The OpenText *System Administration Guide* (CE 26.1, §18.1,
+Table 18-1) does map names to IDs - 1 create, 2 delete, 4 copy, 5 rename, 9
+permissions changed, 11 version added, 12 version deleted, 16 rendition created,
+17 rendition deleted - and the connector offers those as labels when a caller
+passes `include_labels: true`. Check that the numbers your build sends match that
+table before relying on a label; the integer is always the answer that counts.
 
 ## 10. The connector itself
 

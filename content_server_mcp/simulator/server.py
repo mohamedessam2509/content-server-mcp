@@ -350,9 +350,13 @@ class Repository:
         return ids
 
 
-# Audit event types are integers in 26.4 and the enum is not published; these are
-# the simulator's own mapping so a test can tell an add from an update.
-_EVENT_TYPES = {"add": 1, "addversion": 2, "update": 3, "delete": 4}
+# Audit IDs as the OpenText System Administration Guide (CE 26.1, section 18.1,
+# Table 18-1) lists them: 1 create, 2 delete, 4 copy, 5 rename, 9 permissions
+# changed, 11 version added, 12 version deleted, 16 rendition created, 17
+# rendition deleted. 26.4 publishes no enum of its own. ``update`` deliberately
+# keeps an ID the guide's table does not name, so the connector's open-ended
+# label handling is exercised by the simulator and not only by a unit test.
+_EVENT_TYPES = {"add": 1, "addversion": 11, "update": 3, "delete": 2}
 
 
 def _ymd(stamp: str) -> str:
@@ -898,7 +902,11 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
                     self._error(400, "Argument 'rendition_type' is required.")
                     return True
                 if kind not in version.renditions:
-                    self._error(404, f"rendition {kind!r} not found")
+                    # 26.4 documents a generic 500 here and no 404: an absent
+                    # rendition is not "not found", it is "Unable to get node
+                    # rendition". The connector reads that 500 as a missing
+                    # rendition, so the simulator has to answer the same way.
+                    self._error(500, "Unable to get node rendition")
                     return True
                 mime, payload = version.renditions[kind]
                 self._bytes(payload, mime)

@@ -34,11 +34,16 @@ What it does do, and what to weigh before deploying it:
 Two modes, described in [docs/permissions.md](docs/permissions.md):
 
 - `passthrough` (default): the connector acts as the authenticated identity and
-  Content Server enforces every ACL. This is the mode to use unless you have a
-  specific reason not to.
+  Content Server enforces every ACL. Search rows are filtered by Content Server
+  for that same identity, so the server's answer is the answer. This is the mode
+  to use unless you have a specific reason not to.
 - `mirror`: one credential, another identity's ACLs enforced locally. Local
   enforcement is only as good as the last sync, so a stale ACL is denied rather
-  than allowed. Read the mode's limits before using it in front of real users.
+  than allowed. Note what that means for search: Content Server filters rows for
+  the *service* identity, which can read the mirrored subtree, so the connector's
+  own gate is what protects the caller - and anything that returns bytes
+  (`cs_list_renditions`, `cs_fetch_rendition`) needs `see_contents`, not just
+  `see`. Read the mode's limits before using it in front of real users.
 
 ## Reporting a problem
 

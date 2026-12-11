@@ -6,6 +6,11 @@ operations, v2 for most), and a single deployment may sit behind a different
 ``otcs`` context path. When a live instance disagrees with this file, the fix is
 one edit in one place instead of a hunt through the client.
 
+Everything here is relative to ``Settings.base_url``, which carries the whole
+site-specific part: ``/OTCS/cs.exe`` for the default IIS alias, ``/otcs/cs`` for
+the Linux/Tomcat example in the installation guide, or ``livelink`` for the Linux
+installer's default CGI alias. Nothing here may hard-code one of them.
+
 The paths below are the ones published in the **Content Server 26.4 REST API
 specification** (OpenText Developer, "Content Server Rest API" 2.1.0, OAS 3.0)
 and its Implementation Notes. Each line names the operation it maps to, because

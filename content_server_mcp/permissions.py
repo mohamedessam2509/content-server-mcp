@@ -6,9 +6,11 @@ and the connector supports both instead of pretending there is one:
 
 ``passthrough`` (default)
     The connector acts as the user whose credentials it holds. Content Server
-    enforces every ACL on every call. The connector adds no policy of its own -
-    it cannot leak what the upstream identity cannot read - and it never caches
-    content beyond metadata the same identity could fetch again.
+    enforces every ACL on every call - including the permissions it applies to
+    search rows before returning them, for that same identity. The connector adds
+    no policy of its own - it cannot leak what the upstream identity cannot read -
+    and it never caches content beyond metadata the same identity could fetch
+    again.
 
 ``mirror``
     The connector acts with one service credential and enforces the ACLs of a
@@ -16,7 +18,8 @@ and the connector supports both instead of pretending there is one:
     see what "alice" sees. This is the mode that makes a shared connector usable,
     and it is the mode that can be wrong: the local mirror is only as fresh as
     the last sync, so this module is fail-closed and re-verifies before it lets
-    content through.
+    content through. It is also the mode where the server cannot help: search is
+    filtered for the service account, so this gate is the protection.
 
 Rules this module enforces, in order:
 
@@ -25,7 +28,8 @@ Rules this module enforces, in order:
    is somehow bypassed.
 2. Absence of an ACL entry is a **deny**, never an allow.
 3. ``see`` is required to know a node exists; ``see_contents`` is required to
-   read a rendition. Those are Content Server's own two-level visibility rule.
+   list or download a rendition, because See Contents is the right that opens or
+   downloads an item. Those are Content Server's own two-level visibility rule.
 4. When an ACL is stale (older than the configured freshness bound) the entry is
    treated as unknown and denied. A stale mirror must fail closed, not open.
 """
@@ -213,9 +217,12 @@ class PermissionMirror:
     ) -> tuple[Node, ...]:
         """Drop nodes this identity may not see.
 
-        Used on mirror-mode search results: the upstream search runs as the
-        service identity (which can see everything), so the result set must be
-        filtered locally *before* an agent ever sees it.
+        Used on mirror-mode search results. Content Server filters search rows by
+        the permissions of the identity it is authenticating - here, the service
+        account - so the result set arrives as everything that account can see and
+        must be filtered locally *before* an agent sees it. This method is that
+        filter, and in mirror mode it is the only thing between the service
+        account's visibility and the caller.
         """
         if not self.enabled:
             return tuple(node for node, _, _ in nodes)

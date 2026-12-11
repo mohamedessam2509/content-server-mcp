@@ -64,8 +64,8 @@ agent today.
 | `cs_get_node` | metadata for one node |
 | `cs_list_children` | paged children of a container |
 | `cs_list_versions` | version history, oldest first, plus the latest version number |
-| `cs_list_renditions` | available renditions (pdf, thumb, ...) for a version |
-| `cs_fetch_rendition` | download one rendition to the cache: path, mime type, size, sha256 |
+| `cs_list_renditions` | the rendition types the server reports for a version, whatever they are |
+| `cs_fetch_rendition` | download one rendition to the cache: path, mime type, size, sha256 (type from the list above) |
 | `cs_permissions` | the ACL entries the connector holds and (in mirror mode) the identity's effective rights |
 | `cs_audit` | audit trail for a node (when auditing is enabled) |
 | `cs_changes` | the mirror's change log: `added` / `updated` / `deleted` since a sequence number |
@@ -79,7 +79,8 @@ Plus three resources: `cs://health`, `cs://sync/state`, `cs://identity`.
 Every tool returns `{"ok": true, ...}` or `{"ok": false, "error": {"code",
 "message", "hint", "retryable"}}`. An agent can branch on `code`
 (`not_found`, `permission_denied`, `upstream_forbidden`, `rate_limited`,
-`upstream_unavailable`, `capability_unsupported`, ...) instead of parsing prose.
+`upstream_unavailable`, `capability_unsupported`, `rendition_missing`, ...)
+instead of parsing prose.
 
 ## Try it in two minutes
 
@@ -197,7 +198,8 @@ connector usable and the mode that can be wrong, so it is fail-closed:
 
 - no resolved identity, no mirror - it refuses to start;
 - a missing ACL entry is a **deny**, never an allow;
-- `see` is required to know a node exists, `see_contents` to read a rendition;
+- `see` is required to know a node exists; `see_contents` to list or download a
+  rendition (See reveals the item's name, See Contents opens or downloads it);
 - an ACL older than the freshness bound is treated as unknown and **denied**;
 - in search results, nodes the identity cannot see are dropped silently and
   counted in `filtered_out`.
@@ -206,6 +208,29 @@ Its real limit: local enforcement is only as fresh as the last sync, and a
 service credential can read everything, so a bug in this layer is a disclosure.
 Details, including how group ACLs are resolved (and why they are *not* borrowed
 from the service account), are in [docs/permissions.md](docs/permissions.md).
+
+### Search is filtered by Content Server, by the identity you authenticate as
+
+Content Server applies permissions to search itself: it checks permissions
+before it returns rows, and an administrator tunes how many extra rows it checks
+per result (`Search Administration Guide`, "Defining Search Results Counts").
+There is no client-side ACL step to reproduce - by the time a result arrives, the
+server has already decided what the searching identity may see.
+
+That makes the identity the connector authenticates as the thing that decides
+what search can return:
+
+| You want | Authenticate as | What protects the caller |
+| --- | --- | --- |
+| results that reflect the caller's own rights | that caller (`passthrough`) | Content Server |
+| one connector serving several identities (`mirror`) | a service identity that can read the mirrored subtree | **the connector's gate**, not the server |
+
+In mirror mode Content Server does not filter search results to the mirrored
+identity - it has no idea who that is - so `cs_search` returns everything the
+service identity can see and then drops what the mirrored identity may not see,
+reporting the count as `filtered_out`. A privileged service account is not a
+substitute for the caller: if visibility must be enforced by the server, search
+as the caller.
 
 ## Sync, freshness and deletions
 
@@ -277,8 +302,16 @@ findings are checked against the published 26.4 REST API specification
 ("Content Server Rest API" 2.1.0, OAS 3.0.3). The verification log separates
 what that document declares from wire shapes that still require a live check.
 
-Every path lives in `content_server_mcp/endpoints.py`, once, because one
-deployment may sit behind a different `otcs` context path.
+Every path lives in `content_server_mcp/endpoints.py`, once. **The context path is
+site specific, so nothing here hard-codes it.** `CSM_BASE_URL` carries everything
+before `/api`: `https://<host>/OTCS/cs.exe` for the default IIS alias, `https://<host>/otcs/cs`
+for the Linux/Tomcat example in the installation guide (append `/api`), or
+`livelink`, the Linux installer's default CGI alias. REST is served through the
+site's configured HTTP(S) listener, normally 80/443 or whatever port that listener
+uses - **2099 is the Content Server service port, not the HTTP API port** - and no
+separate REST module, enable switch or dedicated API port is documented.
+Authentication is `POST /api/v1/auth` for an `OTCSTicket`; OTDS is the documented
+alternative (`CSM_AUTH_MODE=otds_ticket`), not a requirement.
 
 | Purpose | Call in 26.4 | What comes back |
 | --- | --- | --- |
@@ -328,7 +361,10 @@ behavior:
 * **Size and mime type are version facts, not node properties.** A node read asks
   for the latest version (`fields=versions.element(0)`) to get them.
 * **Downloading a rendition requires `rendition_type`** as a query parameter;
-  listing renditions does not.
+  listing renditions does not. `rendition_type` is a free string, separate from
+  the file extension and MIME type, and no factory-default list is published, so
+  the connector never assumes one exists: it uses a type the rendition list
+  reported.
 
 ### Not confirmed, and how the connector behaves until it is
 
@@ -347,9 +383,32 @@ behavior:
   the safe behaviour is the one implemented: a clause the server does not
   understand produces either no results or an error, and neither moves the
   cursor.
-* **The audit `event_type` enum**, and whether a member's dynamic roles mean
-  anything for access to a node. The connector does not evaluate dynamic
-  permissions; the route exists in `endpoints.py` and is unused on purpose.
+* **The audit `event_type` enum is not published for 26.4.** The specification
+  types it as an integer and gives no mapping. OpenText's *System Administration
+  Guide* (CE 26.1, §18.1, Table 18-1) does map event names to audit IDs - 1
+  create, 2 delete, 4 copy, 5 rename, 9 permissions changed, 11 version added, 12
+  version deleted, 16 rendition created, 17 rendition deleted - and says the table
+  applies to later releases unless superseded, but a release-specific 26.4
+  mapping, and any statement that every administration audit ID equals a REST
+  `event_type`, could not be verified, and optional modules add events of their
+  own. So the integer stays the stored and compared value, and `cs_audit` with
+  `include_labels: true` adds an advisory `event_type_label` for the codes in that
+  table. An unlisted code keeps its integer and gets no label rather than a
+  guess.
+* **A factory-default list of `rendition_type` values.** None is published, and
+  the installation guide gives PDF as an example rather than as a rendition every
+  document has. Nothing here defaults to `"pdf"`: `cs_fetch_rendition` uses the
+  type `cs_list_renditions` reported, or the first type in that list when the
+  caller names none. Downloading an existing rendition is also distinct from
+  generating one - generation needs a configured rendition engine (Intelligent
+  Viewing, or Blazon on premises, which needs its own key), which is outside a
+  read-only connector.
+* **A distinct status for an absent rendition.** The content GET documents a
+  generic 500 ("Unable to get node rendition") and no 404, so a 500 on that path
+  is reported as `rendition_missing` and a 502/503/504 stays an outage.
+* **Whether a member's dynamic roles mean anything for access to a node.** The
+  connector does not evaluate dynamic permissions; the route exists in
+  `endpoints.py` and is unused on purpose.
 * **Whether a member's groups come back complete.** `memberof` accepts `page` and
   `limit` but publishes no paging block, so completeness is inferred from a short
   page and reported (`groups_complete`). Mirror mode says so in a denial reason
@@ -401,7 +460,7 @@ them.
 ## Tests
 
 ```bash
-python -m pytest -q                       # 179 tests, ~45s
+python -m pytest -q                       # 191 tests, ~50s
 python -m pytest -q -m "not slow"         # skip the subprocess test
 python -m pytest -q --cov=content_server_mcp --cov-report=term-missing
 ```
@@ -411,7 +470,7 @@ ACL evaluation, real 429/503 faults, real auth flows (including a fake OTDS), an
 one end-to-end test that launches the console script and speaks JSON-RPC over
 stdio the way an MCP client does.
 
-CI (`.github/workflows/ci.yml`) runs ruff, mypy, pytest on 3.10/3.11/3.12 with an
+CI (`.github/workflows/ci.yml`) runs ruff, mypy, pytest on 3.12/3.13/3.14/3.15 with an
 85% coverage floor, a CLI end-to-end job against the simulator, and a Docker
 build that also checks the image does not run as root.
 

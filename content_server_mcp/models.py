@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from .audit_labels import label_for
+
 
 def _clean(payload: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in payload.items() if value is not None}
@@ -181,6 +183,12 @@ class AuditEvent:
       audit name and is kept apart from it.
 
     The 26.4 audit row carries no unique event id, so none is invented.
+
+    ``event_type_label`` is an optional convenience: the Content Server 26.4
+    specification publishes no enum for ``event_type``, and the labels come from
+    the OpenText System Administration Guide (see :mod:`audit_labels`). It is
+    only added when the caller asks for it, an unlisted code gets no label, and
+    the integer is always present and always the authoritative value.
     """
 
     node_id: int
@@ -190,8 +198,8 @@ class AuditEvent:
     version_number: int | None = None
     audit_name: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        return _clean(
+    def to_dict(self, *, include_label: bool = False) -> dict[str, Any]:
+        payload = _clean(
             {
                 "node_id": self.node_id,
                 "event_type": self.event_type,
@@ -201,6 +209,11 @@ class AuditEvent:
                 "audit_name": self.audit_name,
             }
         )
+        if include_label:
+            label = label_for(self.event_type)
+            if label is not None:
+                payload["event_type_label"] = label
+        return payload
 
 
 @dataclass(frozen=True)

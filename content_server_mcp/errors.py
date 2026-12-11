@@ -112,6 +112,54 @@ class NotFound(ConnectorError):
         )
 
 
+class RenditionMissing(ConnectorError):
+    """The version has no rendition of the requested type.
+
+    Content Server reports an absent rendition with a generic 500 ("Unable to get
+    node rendition") and does not send a 404 for it, so this error exists to keep
+    "there is no such rendition" apart from "the server is broken". The two lead
+    an agent to different next steps: list the renditions, or check health.
+    """
+
+    def __init__(
+        self,
+        node_id: int,
+        *,
+        version_number: int,
+        rendition_type: str | None = None,
+        status: int | None = None,
+        upstream: str | None = None,
+    ) -> None:
+        details: dict[str, Any] = {
+            "node_id": node_id,
+            "version_number": version_number,
+        }
+        if rendition_type:
+            details["rendition_type"] = rendition_type
+        if status is not None:
+            details["status"] = status
+        if upstream:
+            details["upstream"] = upstream
+        message = f"node {node_id} version {version_number} has no renditions"
+        if rendition_type:
+            message = (
+                f"node {node_id} version {version_number} has no rendition of type "
+                f"{rendition_type!r}"
+            )
+        super().__init__(
+            code="rendition_missing",
+            message=message,
+            hint=(
+                "Content Server answers a request for an absent rendition with a generic 500 "
+                "and no 404, so this is read as a missing rendition rather than an outage. "
+                "Call cs_list_renditions and request one of the rendition_type values it "
+                "returns; do not assume a pdf rendition exists."
+            ),
+            retryable=False,
+            details=details,
+        )
+
+
 class RateLimited(ConnectorError):
     def __init__(
         self,

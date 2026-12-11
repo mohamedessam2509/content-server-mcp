@@ -38,12 +38,23 @@ Read-only access to an OpenText Content Server repository.
 
 Typical flow: cs_search (or cs_local_search for a fast, possibly stale answer),
 then cs_get_node for metadata, cs_list_versions for history and
-cs_fetch_rendition for a readable PDF of a document.
+cs_list_renditions followed by cs_fetch_rendition for a readable file of a
+document.
+
+Search rows are filtered by Content Server itself, using the permissions of the
+identity the connector authenticates as. In mirror mode that identity is a
+service account that can read the mirrored subtree, so search returns everything
+that account can see and the connector's own permission gate is what removes
+what the mirrored identity may not see.
 
 Access is enforced upstream and, when the connector runs in mirror mode, also
 locally. A node the acting identity may not see comes back as permission_denied
 with none of its metadata; in a search it is silently left out, and the count of
-what was filtered is reported as filtered_out.
+what was filtered is reported as filtered_out. Opening or downloading anything -
+cs_list_renditions, cs_fetch_rendition - needs see_contents, not see.
+
+A document need not have a PDF rendition, and rendition_type is whatever the
+rendition list reports. A missing rendition comes back as rendition_missing.
 
 Check cs_health before reporting "nothing found": a degraded or down connector
 cannot be trusted to answer that question.
@@ -78,8 +89,10 @@ def build_server(service: ConnectorService) -> MCPServer:
             "Search Content Server live. Use `query` for full text and/or `where` for "
             "Content Server search syntax, for example {OTName:contract*} or "
             "{OTSubType:144}. Narrow to a folder with `parent_id` (it scopes to the "
-            "folder and everything below it). Results are already filtered to what "
-            "the acting identity may see."
+            "folder and everything below it). Content Server filters the rows by the "
+            "permissions of the identity the connector authenticates as; in mirror mode "
+            "that is a service identity, and the connector's own gate is what removes "
+            "what the acting identity may not see (reported as filtered_out)."
         ),
     )
     def cs_search(
@@ -133,8 +146,10 @@ def build_server(service: ConnectorService) -> MCPServer:
     @server.tool(
         name="cs_list_renditions",
         description=(
-            "Renditions available for a document version (pdf, thumb, ...). "
-            "Omit `version` for the latest."
+            "Rendition types available for a document version, as the server reports "
+            "them (there is no published list of defaults, and a document need not have "
+            "a pdf). Requires see_contents. Omit `version` for the latest. Pass one of the "
+            "returned `rendition_type` values to cs_fetch_rendition."
         ),
     )
     def cs_list_renditions(node_id: int, version: int | None = None) -> dict[str, Any]:
@@ -144,12 +159,15 @@ def build_server(service: ConnectorService) -> MCPServer:
         name="cs_fetch_rendition",
         description=(
             "Download one rendition to the connector's cache and return the file path, "
-            "mime type, size and sha256. Subject to the configured byte limit and mime "
-            "allowlist. Omit `version` for the latest."
+            "mime type, size and sha256. Requires see_contents, not see. Pass a "
+            "`rendition_type` from cs_list_renditions; omit it to use the first type that "
+            "list returns (reported as rendition_type_source). Subject to the configured "
+            "byte limit and mime allowlist. A version without that rendition comes back "
+            "as rendition_missing, not as a server error. Omit `version` for the latest."
         ),
     )
     def cs_fetch_rendition(
-        node_id: int, rendition_type: str, version: int | None = None
+        node_id: int, rendition_type: str | None = None, version: int | None = None
     ) -> dict[str, Any]:
         return _safe(
             service.fetch_rendition, node_id=node_id, rendition_type=rendition_type, version=version
@@ -169,7 +187,10 @@ def build_server(service: ConnectorService) -> MCPServer:
         name="cs_audit",
         description=(
             "Audit trail for one node (adds, version adds, updates, deletes) between two "
-            "ISO timestamps. Requires auditing to be enabled on the server."
+            "ISO timestamps. Requires auditing to be enabled on the server. `event_type` "
+            "is the integer Content Server sent; set `include_labels` for an advisory "
+            "`event_type_label` on the codes the OpenText administration guide names "
+            "(unlisted codes keep the integer and get no label)."
         ),
     )
     def cs_audit(
@@ -177,8 +198,16 @@ def build_server(service: ConnectorService) -> MCPServer:
         since: str | None = None,
         until: str | None = None,
         limit: int = 100,
+        include_labels: bool = False,
     ) -> dict[str, Any]:
-        return _safe(service.audit, node_id=node_id, since=since, until=until, limit=limit)
+        return _safe(
+            service.audit,
+            node_id=node_id,
+            since=since,
+            until=until,
+            limit=limit,
+            include_labels=include_labels,
+        )
 
     # ---- connector state ----------------------------------------------
 

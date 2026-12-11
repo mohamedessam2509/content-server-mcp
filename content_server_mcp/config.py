@@ -70,9 +70,14 @@ def _csv(raw: str) -> tuple[str, ...]:
 def normalize_base_url(raw: str) -> str:
     """Validate a Content Server base URL and strip trailing slashes.
 
-    The base URL is the part *before* ``/api``: for the usual deployment that is
-    ``https://host/otcs/cs.exe`` or ``https://host/otcs/llisapi.dll``. Getting
-    this wrong is the single most common setup mistake, so the error says it.
+    The base URL is the part *before* ``/api``, and the context path in it is site
+    specific, which is why it is configuration rather than a constant: the default
+    IIS alias gives ``https://host/OTCS/cs.exe``, the Linux/Tomcat example in the
+    installation guide gives ``https://host/otcs/cs``, and the Linux installer's
+    default CGI alias is ``livelink``. REST is served by the site's HTTP(S)
+    listener (80/443 or its configured port - 2099 is the Content Server service
+    port, not the API port). Getting this wrong is the single most common setup
+    mistake, so the error says it.
     """
     candidate = raw.strip().rstrip("/")
     if not candidate:
