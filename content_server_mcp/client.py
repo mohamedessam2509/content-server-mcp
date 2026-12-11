@@ -209,28 +209,54 @@ def block_items(payload: Any, key: str) -> list[dict[str, Any]]:
     ``results.data.<key>`` (audit, permissions), in each ``results[]`` element's
     ``data`` (versions), and finally at the top level.
     """
-    found: list[dict[str, Any]] = []
+    return block_items_report(payload, key)[0]
 
-    def take(value: Any) -> None:
+
+def block_items_report(payload: Any, key: str) -> tuple[list[dict[str, Any]], int]:
+    """The records in a named block, and how many entries could not be read.
+
+    ``block_items`` keeps only the entries it can parse, which is the right shape for
+    a caller that just wants rows. The count of what it dropped is what a
+    completeness check needs: an entry discarded here never reaches the parser, so a
+    listing with malformed entries looks whole and a partial history was returned as
+    the history. A key that is present but holds neither a record nor a list of them
+    counts as one unreadable entry, and the fallback to the top-level block only
+    happens when nothing was found *and* nothing was unreadable - a malformed block
+    is evidence about this answer, not a reason to look elsewhere and forget it.
+    """
+    found: list[dict[str, Any]] = []
+    unreadable = 0
+
+    def take(value: Any) -> tuple[list[dict[str, Any]], int]:
         if isinstance(value, dict):
-            found.append(value)
-        elif isinstance(value, list):
-            found.extend(item for item in value if isinstance(item, dict))
+            return [value], 0
+        if isinstance(value, list):
+            records = [item for item in value if isinstance(item, dict)]
+            return records, len(value) - len(records)
+        if value is None:
+            return [], 0
+        return [], 1
 
     if not isinstance(payload, dict):
-        return found
+        return found, unreadable
     results = payload.get("results")
     if isinstance(results, dict):
         data = results.get("data")
         if isinstance(data, dict):
-            take(data.get(key))
+            records, dropped = take(data.get(key))
+            found.extend(records)
+            unreadable += dropped
     if isinstance(results, list):
         for item in results:
             data = _data_of(item)
-            take(data.get(key))
-    if not found:
-        take(payload.get(key))
-    return found
+            records, dropped = take(data.get(key))
+            found.extend(records)
+            unreadable += dropped
+    if not found and not unreadable:
+        records, dropped = take(payload.get(key))
+        found.extend(records)
+        unreadable += dropped
+    return found, unreadable
 
 
 def rendition_items(payload: Any) -> list[dict[str, Any]]:
@@ -658,9 +684,10 @@ class ContentServerClient:
         number of pages.
 
         The answer says whether the walk saw everything. A listing that stops at the
-        page limit, or that cannot tell whether more pages exist, is returned as
-        partial: its last entry is not the latest version, and a caller that assumed
-        otherwise would download an older version and call it current.
+        page limit, that cannot tell whether more pages exist, or that lost a record
+        the block reader or this parser could not read, is returned as partial: its
+        last entry is not the latest version, and a caller that assumed otherwise
+        would download an older version and call it current.
 
         A version's ``owner_id`` is the id of the version owner; the schema
         publishes no creator name, so ``created_by`` stays empty unless something
@@ -673,6 +700,7 @@ class ContentServerClient:
         page = 1
         page_size = 100
         unnumbered = 0
+        discarded_records = 0
         while True:
             response = self.transport.get(
                 versions_path(self.endpoints, node_id),
@@ -680,7 +708,11 @@ class ContentServerClient:
             )
             payload = response.json()
             require_results_envelope(payload, "GET /api/v2/nodes/{id}/versions")
-            items = block_items(payload, "versions")
+            items, discarded = block_items_report(payload, "versions")
+            # An entry the block reader could not turn into a record was dropped before
+            # this loop ever saw it, so it is counted here: a listing that lost records
+            # on the way in is not the whole history either.
+            discarded_records += discarded
             for props in items:
                 number = _as_int(_first(props, ("version_number", "version", "number")))
                 if number is None:
@@ -729,9 +761,19 @@ class ContentServerClient:
                 )
                 logger.warning("node %s: %s", node_id, reason)
                 break
-        if unnumbered and complete:
+        if complete and (discarded_records or unnumbered):
             complete = False
-            reason = f"{unnumbered} version record(s) carried no version number"
+            # Two different failures, said separately: a record that arrived in a shape
+            # nothing here could read, and a record that read fine but carries no version
+            # number. Either one means the listing lost something.
+            parts = []
+            if discarded_records:
+                parts.append(
+                    f"{discarded_records} version record(s) in the listing could not be read"
+                )
+            if unnumbered:
+                parts.append(f"{unnumbered} version record(s) carried no version number")
+            reason = " and ".join(parts)
             logger.warning("node %s: %s", node_id, reason)
         return VersionHistory(
             versions=tuple(sorted(versions, key=lambda version: version.version_number)),

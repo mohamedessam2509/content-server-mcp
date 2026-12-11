@@ -132,3 +132,50 @@ def test_a_resumed_full_walk_keeps_the_original_start_as_the_cursor(
     assert service.store.get_state("search_cursor") == walk_start, (
         "the cursor moved to the final pass's start instead of the walk's"
     )
+
+
+# --- residual F08: a discarded version record makes the listing partial --------
+
+
+def test_a_version_listing_that_dropped_a_record_is_not_complete() -> None:
+    """The block reader dropped the malformed entry, so the check never saw it."""
+    from content_server_mcp.client import (
+        ContentServerClient,
+        block_items,
+        block_items_report,
+    )
+    from content_server_mcp.config import Settings
+    from content_server_mcp.transport import Transport
+
+    class FakeResponse:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    settings = Settings(base_url="http://example.invalid/otcs/cs.exe")
+    transport = Transport(settings)
+    client = ContentServerClient(settings, transport)
+
+    versions = [{"version_number": 2}, "a record this parser cannot read", None]
+    payload: dict[str, Any] = {
+        "results": [{"data": {"versions": versions}}],
+        "collection": [{"paging": [{"page_total": 1}]}],
+    }
+
+    # What the parser used to see: the readable record, and no sign that two entries
+    # were dropped on the way in.
+    assert block_items(payload, "versions") == [{"version_number": 2}]
+
+    # The parser now reports both halves: the records it read and the ones it dropped.
+    records, discarded = block_items_report(payload, "versions")
+    assert [record["version_number"] for record in records] == [2]
+    assert discarded == 2
+
+    transport.get = lambda *args, **kwargs: FakeResponse(payload)  # type: ignore[method-assign]
+    history = client.list_versions(3001)
+    assert [version.version_number for version in history.versions] == [2]
+    assert history.complete is False, "a listing that lost records claimed to be the history"
+    assert history.latest is None
+    assert "could not be read" in (history.reason or ""), history.reason
