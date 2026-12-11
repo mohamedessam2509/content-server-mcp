@@ -57,6 +57,7 @@ from .errors import (
 )
 from .models import (
     AuditEvent,
+    AuditListing,
     Node,
     NodeVersion,
     PermissionEntry,
@@ -91,6 +92,9 @@ MAX_VERSION_PAGES = 100
 # they are followed until a short page and bounded here.
 MAX_GROUP_PAGES = 50
 MAX_ACL_PAGES = 50
+# One audit page. The call is paged upstream, so the size is the caller's to pick
+# within a bound; the answer says whether more follow.
+MAX_AUDIT_PAGE_SIZE = 500
 
 # The envelopes this client knows how to read. A response carrying none of them is
 # a protocol error, not an empty result.
@@ -1018,7 +1022,7 @@ class ContentServerClient:
                     details={"node_id": node_id, "pages": MAX_ACL_PAGES},
                 )
 
-    def audit_events(
+    def audit_listing(
         self,
         node_id: int,
         *,
@@ -1026,8 +1030,8 @@ class ContentServerClient:
         until: str | None = None,
         page: int = 1,
         limit: int = 100,
-    ) -> tuple[AuditEvent, ...]:
-        """Audit rows for one node.
+    ) -> AuditListing:
+        """One page of audit rows for a node, and whether it is the whole trail.
 
         26.4 answers ``GET /v2/nodes/{id}/audit`` with
         ``{"results": {"data": {"audit": [{...}]}}}``. In that row ``id`` is the
@@ -1039,10 +1043,18 @@ class ContentServerClient:
 
         ``where_audit_date_start`` / ``where_audit_date_end`` are OpenAPI *date*
         values (``YYYY-MM-DD``), not timestamp filters: the schema says
-        ``format: date``. A caller passing a full timestamp would have it rejected
-        or silently truncated, so only a date is sent and the rest is compared
-        locally by whoever needs finer precision.
+        ``format: date``. So the filter has day precision and nothing here pretends
+        otherwise: a full timestamp is truncated to its date, and the answer says the
+        window was applied as whole days.
+
+        The call is paged. Returning one page and calling it the trail is how a
+        caller read a window as complete while rows sat on a later page, so the
+        answer says whether more follow (from the paging block when the server sends
+        one, otherwise from "the page came back full"), and counts the records that
+        could not be read as making the listing incomplete.
         """
+        page = max(1, page)
+        limit = max(1, min(limit, MAX_AUDIT_PAGE_SIZE))
         params: list[tuple[str, str]] = [("page", str(page)), ("limit", str(limit))]
         if since:
             params.append(("where_audit_date_start", _as_date(since)))
@@ -1057,10 +1069,15 @@ class ContentServerClient:
             ) from exc
         payload = response.json()
         require_results_envelope(payload, "GET /api/v2/nodes/{id}/audit")
+        records, discarded = block_items_report(payload, "audit")
         events: list[AuditEvent] = []
-        for props in block_items(payload, "audit"):
+        undated = 0
+        for props in records:
             occurred = _first(props, ("audit_date", "date", "occurred_at"))
             if not occurred:
+                # A record without a date is not an event this can place in the
+                # window; dropping it silently is what made a partial trail look whole.
+                undated += 1
                 continue
             events.append(
                 AuditEvent(
@@ -1072,7 +1089,67 @@ class ContentServerClient:
                     audit_name=_as_str(_first(props, ("audit_name",))),
                 )
             )
-        return tuple(events)
+        info = paging_info(payload)
+        total = info.get("total_count")
+        page_total = info.get("page_total")
+        effective_limit = info.get("limit") or limit
+        if page_total is not None:
+            has_more = page < page_total
+        elif total is not None:
+            has_more = page * effective_limit < total
+        else:
+            # No paging block: a full page is the only evidence that more may exist,
+            # and it is reported as such rather than as "this is everything".
+            has_more = len(records) >= effective_limit
+        next_page = page + 1 if has_more else None
+
+        complete = True
+        reason: str | None = None
+        lost = discarded + undated
+        if lost:
+            complete = False
+            parts = []
+            if discarded:
+                parts.append(f"{discarded} audit record(s) could not be read")
+            if undated:
+                parts.append(f"{undated} audit record(s) carried no date")
+            reason = " and ".join(parts)
+        if not records and (total or 0) > 0:
+            complete = False
+            reason = (
+                f"page {page} came back empty while the response reports {total} "
+                "record(s), so the trail contradicts itself"
+            )
+        if has_more:
+            complete = False
+            pages = f" of {page_total}" if page_total is not None else ""
+            more = f"page {page}{pages} is one page of a longer trail"
+            reason = f"{reason}; {more}" if reason else more
+        if reason:
+            logger.warning("node %s: audit listing incomplete: %s", node_id, reason)
+        return AuditListing(
+            events=tuple(events),
+            page=page,
+            limit=limit,
+            total=total,
+            has_more=has_more,
+            next_page=next_page,
+            complete=complete,
+            reason=reason,
+        )
+
+    def audit_events(
+        self,
+        node_id: int,
+        *,
+        since: str | None = None,
+        until: str | None = None,
+        page: int = 1,
+        limit: int = 100,
+    ) -> tuple[AuditEvent, ...]:
+        """The audit rows on one page. :meth:`audit_listing` also says if it is all."""
+        listing = self.audit_listing(node_id, since=since, until=until, page=page, limit=limit)
+        return listing.events
 
     def ping(self, probe_node_id: int | None = None) -> dict[str, Any]:
         """Cheapest possible authenticated round trip, used by the health check."""

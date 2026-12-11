@@ -217,6 +217,29 @@ class AuditEvent:
 
 
 @dataclass(frozen=True)
+class AuditListing:
+    """One page of audit rows, with whether it is the whole trail.
+
+    The upstream call is paged (``page`` and ``limit``, paging under
+    ``collection.paging``) and its date filters are dates, so an answer that returned
+    a page and called it the trail let a caller read a window as complete when rows
+    were still on later pages. ``complete`` means *everything the server holds for
+    this window is in* ``events``: a page with more behind it, a record nothing could
+    read, and an empty page under a non-zero total are all incomplete, each with a
+    ``reason`` a caller can act on.
+    """
+
+    events: tuple[AuditEvent, ...]
+    page: int
+    limit: int
+    total: int | None
+    has_more: bool
+    next_page: int | None
+    complete: bool
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
 class RenditionFile:
     node_id: int
     version_number: int

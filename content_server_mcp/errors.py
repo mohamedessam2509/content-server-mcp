@@ -59,6 +59,32 @@ class ProtocolError(ConnectorError):
         )
 
 
+class InvalidRequest(ConnectorError):
+    """A tool argument the connector will not act on.
+
+    Distinct from a permission problem and from an upstream failure: the call was
+    well-formed JSON but asked for something this connector does not do, such as an
+    unknown sync mode or a duration that is negative, not a number, or beyond the
+    bound. Answering it as a pass that then behaves surprisingly is worse than
+    refusing it.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        hint: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            code="invalid_request",
+            message=message,
+            hint=hint,
+            retryable=False,
+            details=details or {},
+        )
+
+
 class UpstreamUnavailable(ConnectorError):
     def __init__(self, message: str, details: dict[str, Any] | None = None) -> None:
         super().__init__(

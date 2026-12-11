@@ -10,10 +10,11 @@ Every tool returns a dict. Failures are values, not protocol errors:
            "retryable": false}}
 ```
 
-Error codes: `config_error`, `protocol_error`, `not_found`, `upstream_forbidden`,
-`upstream_auth_failed`, `upstream_unavailable`, `upstream_timeout`,
-`rate_limited`, `permission_denied`, `identity_unresolved`, `sync_busy`,
-`capability_unsupported`, `rendition_missing`, `read_only_violation`.
+Error codes: `config_error`, `protocol_error`, `invalid_request`, `not_found`,
+`upstream_forbidden`, `upstream_auth_failed`, `upstream_unavailable`,
+`upstream_timeout`, `rate_limited`, `permission_denied`, `identity_unresolved`,
+`sync_busy`, `capability_unsupported`, `rendition_missing`,
+`read_only_violation`.
 
 ---
 
@@ -52,6 +53,20 @@ Search the metadata mirror. `query` may be empty, which lists what is mirrored.
 Returns `nodes[]`, `count`, `limit`, `has_more`, `source: "mirror"`,
 `mirror_lag_seconds`. Fast, and works while Content Server is unreachable - but only
 as fresh as the last sync, which is why the lag is in the answer.
+
+Its **authorization** is as fresh as that sync too. Rows are gated against the ACLs
+the mirror holds, refreshed on a cooldown (`CSM_ACL_REFRESH_COOLDOWN_SECONDS`) and
+under a per-minute refresh budget, so a grant or a revocation made upstream may not
+be reflected here yet. That is the price of answering without asking Content Server,
+and it is why this tool is not the place to prove that a caller cannot see something:
+`cs_search` asks the server as the acting identity.
+
+With `CSM_PER_CALLER_IDENTITY=true` this tool is refused (`capability_unsupported`).
+The mirror is one shared snapshot written by the process account, so its rows, ACLs
+and tombstones say nothing about what a particular caller may see, and a pass run
+with the caller's restricted visibility would rewrite metadata and cursors for
+everybody. In that mode every read is live: `cs_search`, `cs_get_node`,
+`cs_list_children`, `cs_list_versions`, `cs_list_renditions`.
 
 `offset` starts the search further into the match set, and whenever the answer says
 `has_more` it also carries `next_offset`: pass that back as `offset` to read what a
@@ -96,7 +111,14 @@ exact answer.
 
 `node_id` → `versions[]` (oldest first) with `version_number`, `name`,
 `description`, `created_at`, `created_by`, `size`, `mime_type`,
-`rendition_types[]`; plus `latest`.
+`rendition_types[]`; plus `versions_complete` and, only when it is true, `latest`.
+
+`latest` is reported **only** for a complete listing. A listing that stopped at its
+page limit, contradicted its own paging, or lost a record the parser could not read
+ends with an older version, and calling that "the latest" is how a caller downloads
+the superseded policy and quotes it as current. An incomplete listing carries
+`versions_note` saying why, and `cs_fetch_rendition` without a `version` raises
+`version_history_incomplete` rather than guessing.
 
 ## `cs_list_renditions`
 
@@ -116,6 +138,11 @@ Downloads to `CSM_RENDITION_CACHE_DIR` and returns `path`, `mime_type`, `bytes`,
 `sha256`. Requires `see_contents` in mirror mode. Omit `rendition_type` and the
 first type the rendition list reports is used, with `rendition_type_source`
 saying so; nothing defaults to `pdf`.
+
+The `path` is on **the host running the connector**, not on the client's machine -
+`path_scope` says so in the answer. A client on another host cannot open it, and
+should not try: the connector is what holds the file, so ask it for the bytes
+instead of reading a path that only exists on the other side of the connection.
 
 A version without that rendition is `rendition_missing` (not `not_found`): 26.4
 answers an absent rendition with a generic 500 and no 404. A 500 alone does not
@@ -165,9 +192,23 @@ entries apply to the caller and does not guess.
 
 ## `cs_audit`
 
-`node_id`, `since`, `until` (ISO timestamps), `limit`, `include_labels` →
-`events[]` with `event_type`, `occurred_at`, `user`, `version_number`.
-`capability_unsupported` when auditing is off.
+`node_id`, `since`, `until` (dates, `YYYY-MM-DD`), `page`, `limit`,
+`include_labels` → `events[]` with `event_type`, `occurred_at`, `user`,
+`version_number`; plus `page`, `limit`, `total`, `has_more`, `next_page` and
+`audit_complete`. `capability_unsupported` when auditing is off.
+
+`since` and `until` are **dates**, because that is what the upstream filter is
+(`format: date`). A time of day in either is truncated to its date, so the window is
+whole days, and an answer that used them carries `date_filter_precision` saying so.
+An `occurred_at` is a date for the same reason: the audit row has no timestamp this
+connector can trust.
+
+The call is paged upstream, so `audit_complete` says whether `events[]` is everything
+the server holds for the window. When it is false, `has_more` and `next_page` say
+where the rest is, and `audit_note` says what is missing - a later page, a record
+that could not be read, or a page that came back empty under a non-zero total.
+Reading one page and treating it as the trail is how a deleted-and-recreated document
+looked untouched.
 
 `event_type` is the integer Content Server sent and is the value to filter or
 compare on; 26.4 publishes no enum for it. `include_labels: true` adds an
@@ -209,6 +250,12 @@ What the feed deliberately does not report:
 
 `mode` (`incremental` | `full`), `max_seconds` (default 60) → `pass` (the stats
 above plus `complete` and `errors`) and the refreshed `sync` status.
+
+Both arguments are checked before anything runs. A `mode` that is not one of the two
+is refused with `invalid_request` instead of being run as a delta, and so is a
+`max_seconds` that is not a finite number, is negative, or is above 3600. `0` means
+no budget, which is why a negative or `NaN` duration used to be dangerous: it reached
+the engine as "no budget" while the caller believed it had asked for a short pass.
 
 An incomplete pass is still `ok: true` at the tool level: the pass ran, and what
 it could not do is in `pass.errors`. `sync_busy` is the one error, when another

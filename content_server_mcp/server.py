@@ -173,9 +173,15 @@ def build_server(service: ConnectorService) -> MCPServer:
         description=(
             "Search the local metadata mirror. Much faster than cs_search and works when "
             "Content Server is unreachable, but only as fresh as the last sync: the answer "
-            "includes mirror_lag_seconds. When the answer says has_more, it also carries "
-            "next_offset: pass that back as offset to read the rows the scan budget or the "
-            "limit left behind."
+            "includes mirror_lag_seconds. Its authorization is as fresh as that too - rows "
+            "are gated against the ACLs the mirror holds and refreshes on a cooldown, so a "
+            "grant or revocation made upstream may not be reflected in this answer yet. "
+            "Not available with per-caller identity (it answers from the connector's shared "
+            "mirror, which cannot be scoped to one caller; it fails with "
+            "capability_unsupported - use cs_search there). Paging by `offset` is best "
+            "effort: a sync pass that changes rows between pages can repeat or skip one. "
+            "When the answer says has_more, it also carries next_offset: pass that back as "
+            "offset to read the rows the scan budget or the limit left behind."
         ),
     )
     def cs_local_search(query: str, limit: int = 25, offset: int = 0) -> dict[str, Any]:
@@ -202,7 +208,12 @@ def build_server(service: ConnectorService) -> MCPServer:
 
     @server.tool(
         name="cs_list_versions",
-        description="Version history of a document, oldest first, with the latest version number.",
+        description=(
+            "Version history of a document, oldest first. `latest` is reported only when "
+            "the listing is complete (`versions_complete: true`): a listing that stopped at "
+            "a page limit, contradicted its own paging, or lost a record ends with an older "
+            "version, so its last entry is not the newest one and `versions_note` says why."
+        ),
     )
     def cs_list_versions(node_id: int) -> dict[str, Any]:
         return _safe(service.list_versions, node_id=node_id)
@@ -223,7 +234,9 @@ def build_server(service: ConnectorService) -> MCPServer:
         name="cs_fetch_rendition",
         description=(
             "Download one rendition to the connector's cache and return the file path, "
-            "mime type, size and sha256. Requires see_contents, not see. Pass a "
+            "mime type, size and sha256. The path is on the host running this connector, "
+            "not on the client's machine - `path_scope` says so in the answer - so a client "
+            "on another host cannot open it directly. Requires see_contents, not see. Pass a "
             "`rendition_type` from cs_list_renditions; omit it to use the first type that "
             "list returns (reported as rendition_type_source). Subject to the configured "
             "byte limit and mime allowlist (an exact match, and a download with no "
@@ -243,8 +256,11 @@ def build_server(service: ConnectorService) -> MCPServer:
     @server.tool(
         name="cs_permissions",
         description=(
-            "Effective rights of the acting identity on a node, plus the ACL entries the "
-            "connector holds. Use it to explain why something is or is not visible."
+            "The ACL entries that apply to the acting identity on a node, plus where they "
+            "came from and when they were read. `effective_rights` is a locally computed "
+            "list in mirror mode only; with passthrough it is null, because Content Server "
+            "decides and a local evaluation would be a guess - the `note` says so. Use it to "
+            "explain why something is or is not visible."
         ),
     )
     def cs_permissions(node_id: int) -> dict[str, Any]:
@@ -253,8 +269,13 @@ def build_server(service: ConnectorService) -> MCPServer:
     @server.tool(
         name="cs_audit",
         description=(
-            "Audit trail for one node (adds, version adds, updates, deletes) between two "
-            "ISO timestamps. Requires auditing to be enabled on the server. `event_type` "
+            "Audit trail for one node (adds, version adds, updates, deletes). Requires "
+            "auditing to be enabled on the server. `since` and `until` are dates "
+            "(YYYY-MM-DD): Content Server filters audit by date, so a time of day is "
+            "truncated and the window is whole days (`date_filter_precision` says so). The "
+            "call is paged: `page` and `limit` choose the page, `audit_complete` says "
+            "whether `events[]` is the whole trail for the window, and `has_more` / "
+            "`next_page` / `audit_note` say what is missing and where it is. `event_type` "
             "is the integer Content Server sent; set `include_labels` for an advisory "
             "`event_type_label` on the codes the OpenText administration guide names "
             "(unlisted codes keep the integer and get no label)."
@@ -264,6 +285,7 @@ def build_server(service: ConnectorService) -> MCPServer:
         node_id: int,
         since: str | None = None,
         until: str | None = None,
+        page: int = 1,
         limit: int = 100,
         include_labels: bool = False,
     ) -> dict[str, Any]:
@@ -272,6 +294,7 @@ def build_server(service: ConnectorService) -> MCPServer:
             node_id=node_id,
             since=since,
             until=until,
+            page=page,
             limit=limit,
             include_labels=include_labels,
         )
@@ -306,11 +329,13 @@ def build_server(service: ConnectorService) -> MCPServer:
     @server.tool(
         name="cs_sync_now",
         description=(
-            "Run one sync pass now: mode incremental or full. Incremental re-reads a "
-            "bounded modified-date window per configured root and re-checks the containers "
-            "it touched, so it can tombstone children that disappeared; full walks the "
-            "whole tree and propagates deletions when the walk completes. max_seconds is a "
-            "soft budget - the pass stops at the next page boundary - and 0 disables it."
+            "Run one sync pass now: mode incremental or full (any other value is refused "
+            "with invalid_request, rather than silently run as a delta). Incremental re-reads "
+            "a bounded modified-date window per configured root and re-checks the containers "
+            "it touched, so it can tombstone children that disappeared; full walks the whole "
+            "tree and propagates deletions when the walk completes. max_seconds is a soft "
+            "budget - the pass stops at the next page boundary - it must be a finite number "
+            "between 0 and 3600, and 0 disables it."
         ),
     )
     def cs_sync_now(mode: str = "incremental", max_seconds: float = 60.0) -> dict[str, Any]:

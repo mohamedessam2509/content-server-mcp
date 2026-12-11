@@ -14,6 +14,7 @@ agent that gets a raised exception in a tool result usually cannot.
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections import deque
@@ -30,6 +31,7 @@ from .errors import (
     CallerIdentityRequired,
     CapabilityUnsupported,
     ConnectorError,
+    InvalidRequest,
     PermissionDenied,
     PermissionUnknown,
     RenditionMissing,
@@ -56,6 +58,10 @@ REFRESH_LOCK_CAP = 256
 LOCAL_SEARCH_SCAN_LIMIT = 2000
 LOCAL_SEARCH_CHUNK = 100
 LOCAL_SEARCH_MAX_PAGE = 200
+
+# What one sync pass may be asked to run for. ``0`` keeps its meaning: no budget.
+SYNC_MAX_SECONDS = 3600.0
+SYNC_MODES = ("incremental", "full")
 """Rows one page of a local search returns.
 
 The store caps a single query one row above this, which is the lookahead that
@@ -601,6 +607,14 @@ class ConnectorService:
             cache_dir=self._rendition_cache_dir(),
         )
         payload: dict[str, Any] = {"ok": True, "rendition": file.to_dict()}
+        # The file lands on the host running this connector, which is not necessarily
+        # the host the client runs on. Handing back a bare path let a remote client
+        # treat a server-local path as its own and fail somewhere else entirely.
+        payload["path_scope"] = (
+            "the path is on the host running this connector, not on the client's "
+            "machine: a client on another host cannot open it directly and needs the "
+            "connector to hand it the bytes"
+        )
         if from_list:
             payload["rendition_type_source"] = "rendition list (no type was requested)"
         return payload
@@ -808,7 +822,13 @@ class ConnectorService:
         # deletion candidates, and a caller's restricted view must not be allowed to
         # decide any of that. The CLI's `sync` subcommand is the operator's route.
         self._cached_surface("cs_sync_now")
-        stats = self.sync.run(mode=mode, deadline_seconds=max_seconds)
+        # An MCP tool argument is JSON somebody else wrote: a mode of "Full" or a
+        # duration of "60" used to reach the engine as-is, and a duration of -1 or NaN
+        # silently meant "no budget" because a false-y or non-finite deadline is the
+        # same as none. Refusing the shape is the honest answer.
+        mode = _validated_sync_mode(mode)
+        budget = _validated_sync_seconds(max_seconds)
+        stats = self.sync.run(mode=mode, deadline_seconds=budget)
         # A pass changes what readiness would say, so the cached verdict goes.
         self.health.invalidate_readiness()
         # An incomplete pass is not a success. ``ok: true`` next to
@@ -994,25 +1014,56 @@ class ConnectorService:
         *,
         since: str | None = None,
         until: str | None = None,
+        page: int = 1,
         limit: int = 100,
         include_labels: bool = False,
     ) -> dict[str, Any]:
-        """Audit rows for a node.
+        """One page of audit rows, and whether it is the whole trail.
 
         ``event_type`` stays the integer Content Server sent. ``include_labels``
         adds an advisory ``event_type_label`` for the codes the OpenText
         administration guide names; unlisted codes keep the integer and get no
         label (see :mod:`content_server_mcp.audit_labels`).
+
+        Two things the answer must not overstate:
+
+        * **Pagination.** The upstream call is paged, so a page presented as the trail
+          let a caller read a window as complete while rows sat on a later page.
+          ``audit_complete`` says whether ``events[]`` is everything the server holds
+          for this window, with ``has_more`` / ``next_page`` and an ``audit_note`` when
+          it is not.
+        * **Precision.** ``since`` / ``until`` are applied upstream as dates
+          (``format: date``), so the filter has day precision. A caller that passes a
+          timestamp gets the whole day it falls in, and the answer says so instead of
+          implying a timestamp filter the server does not have.
         """
         self._require_caller()
         self._gate(node_id)
-        events = self.client.audit_events(node_id, since=since, until=until, limit=limit)
+        listing = self.client.audit_listing(
+            node_id, since=since, until=until, page=page, limit=limit
+        )
         payload: dict[str, Any] = {
             "ok": True,
             "node_id": node_id,
-            "events": [event.to_dict(include_label=include_labels) for event in events],
-            "count": len(events),
+            "events": [event.to_dict(include_label=include_labels) for event in listing.events],
+            "count": len(listing.events),
+            "page": listing.page,
+            "limit": listing.limit,
+            "total": listing.total,
+            "has_more": listing.has_more,
+            "next_page": listing.next_page,
+            "audit_complete": listing.complete,
         }
+        if since or until:
+            payload["date_filter_precision"] = (
+                "upstream filters audit by date (YYYY-MM-DD), so since/until were "
+                "applied as whole days: a time of day in either is truncated, not "
+                "honoured"
+            )
+        if not listing.complete:
+            payload["audit_note"] = listing.reason or (
+                "this is one page of the audit trail, not the whole of it"
+            )
         if include_labels:
             payload["event_type_labels"] = (
                 "advisory: from the OpenText administration guide, not a 26.4 enum; "
@@ -1065,6 +1116,64 @@ class ConnectorService:
                 node_id=node_id,
             )
         return latest.version_number
+
+
+def _validated_sync_mode(mode: Any) -> str:
+    """The sync mode, or a refusal naming what was accepted.
+
+    The engine treats anything that is not ``full`` as a delta, so a mode of
+    ``"Full"``, ``"full "`` or ``7`` ran a delta and reported it under the name it was
+    given. That is a caller reading a delta as a reconciliation.
+    """
+    if not isinstance(mode, str):
+        raise InvalidRequest(
+            f"sync mode must be a string, not {type(mode).__name__}",
+            hint="Use 'incremental' or 'full'.",
+            details={"mode": repr(mode)},
+        )
+    normalized = mode.strip().lower()
+    if normalized not in SYNC_MODES:
+        raise InvalidRequest(
+            f"unknown sync mode {mode!r}",
+            hint="Use 'incremental' for a bounded modified-date window or 'full' for a walk of the roots.",
+            details={"mode": mode, "accepted": list(SYNC_MODES)},
+        )
+    return normalized
+
+
+def _validated_sync_seconds(value: Any) -> float:
+    """A sync budget in seconds, or a refusal.
+
+    ``0`` disables the budget, which is why a negative number or ``NaN`` reaching the
+    engine was not harmless: both are false-y or unorderable in the same way, so the
+    pass ran unbounded while the caller believed it had asked for a short one.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise InvalidRequest(
+            f"max_seconds must be a number, not {type(value).__name__}",
+            hint="Pass seconds as a number, or 0 for no budget.",
+            details={"max_seconds": repr(value)},
+        )
+    seconds = float(value)
+    if not math.isfinite(seconds):
+        raise InvalidRequest(
+            f"max_seconds must be a finite number, not {seconds!r}",
+            hint="Pass seconds as a number, or 0 for no budget.",
+            details={"max_seconds": repr(value)},
+        )
+    if seconds < 0:
+        raise InvalidRequest(
+            f"max_seconds must be zero or more, not {seconds}",
+            hint="0 disables the budget; a negative duration is not a shorter one.",
+            details={"max_seconds": seconds},
+        )
+    if seconds > SYNC_MAX_SECONDS:
+        raise InvalidRequest(
+            f"max_seconds must be at most {SYNC_MAX_SECONDS:g}, not {seconds}",
+            hint="A pass is meant to be one bounded step; run it again for more work.",
+            details={"max_seconds": seconds, "maximum": SYNC_MAX_SECONDS},
+        )
+    return seconds
 
 
 def _neutral_change(record: ChangeRecord) -> dict[str, Any]:

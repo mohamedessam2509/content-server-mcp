@@ -8,6 +8,7 @@ could retry before the server asked and had no deadline for the whole operation.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -137,3 +138,100 @@ def test_a_match_set_that_is_exactly_one_page_carries_no_continuation(
         assert "next_offset" not in page
     finally:
         service.close()
+
+
+# --- M02-M07: the tool contracts say what the tools actually do ----------------
+
+
+def _tools(service: Any) -> dict[str, Any]:
+    from content_server_mcp.server import build_server
+
+    return {tool.name: tool for tool in asyncio.run(build_server(service).list_tools())}
+
+
+def test_the_local_search_description_states_its_freshness_and_its_per_caller_gap(
+    service: Any,
+) -> None:
+    """It promised speed and lag, and said nothing about authorization or availability."""
+    description = _tools(service)["cs_local_search"].description or ""
+    assert "mirror_lag_seconds" in description
+    assert "authorization" in description.lower(), description
+    assert "per-caller" in description, description
+    assert "capability_unsupported" in description, description
+    assert "best effort" in description, description
+
+
+def test_the_permissions_description_does_not_promise_effective_rights_in_passthrough(
+    service: Any,
+) -> None:
+    description = _tools(service)["cs_permissions"].description or ""
+    assert "effective_rights" in description
+    assert "null" in description and "passthrough" in description, description
+
+    payload = service.permissions(3001)
+    assert payload["permission_mode"] == "passthrough"
+    assert payload["effective_rights"] is None
+
+
+def test_the_version_description_ties_latest_to_a_complete_listing(service: Any) -> None:
+    description = _tools(service)["cs_list_versions"].description or ""
+    assert "versions_complete" in description
+    assert "complete" in description and "latest" in description
+
+
+def test_the_rendition_description_says_where_the_path_is(service: Any) -> None:
+    description = _tools(service)["cs_fetch_rendition"].description or ""
+    assert "host running this connector" in description, description
+
+    payload = service.fetch_rendition(3001, rendition_type="pdf")
+    assert payload["rendition"]["path"]
+    assert "connector" in payload["path_scope"], payload["path_scope"]
+
+
+def test_audit_says_whether_the_page_is_the_whole_trail(service: Any) -> None:
+    """One page used to be returned as the trail, and dates as if they were timestamps."""
+    first = service.audit(3001, limit=2)
+    assert first["count"] == 2
+    assert first["has_more"] is True
+    assert first["next_page"] == 2
+    assert first["audit_complete"] is False
+    assert first["audit_note"], "an incomplete trail has to say what is missing"
+
+    rest = service.audit(3001, page=first["next_page"], limit=2)
+    assert rest["has_more"] is False
+    assert rest["next_page"] is None
+    assert rest["audit_complete"] is True
+
+    dated = service.audit(3001, since="2026-01-01T10:30:00Z")
+    assert "date" in dated["date_filter_precision"]
+    assert "truncated" in dated["date_filter_precision"]
+
+
+def test_audit_reports_a_page_that_could_not_be_read_as_incomplete() -> None:
+    payload = {
+        "results": {"data": {"audit": [{"id": 3001, "audit_date": "2026-01-01"}, {"id": 3001}]}},
+        "collection": {"paging": {"total_count": 2, "page_total": 1}},
+    }
+    listing = client_with(payload).audit_listing(3001)
+    assert len(listing.events) == 1
+    assert listing.complete is False
+    assert "no date" in (listing.reason or ""), listing.reason
+
+
+def test_sync_now_refuses_a_mode_and_a_duration_it_cannot_use(service: Any) -> None:
+    from content_server_mcp.errors import InvalidRequest
+
+    for mode in ("everything", 7, None):
+        with pytest.raises(InvalidRequest):
+            service.sync_now(mode=mode)  # type: ignore[arg-type]
+    for seconds in (-1, float("nan"), float("inf"), "60", 10_000):
+        with pytest.raises(InvalidRequest):
+            service.sync_now(max_seconds=seconds)  # type: ignore[arg-type]
+
+    # The tool turns the refusal into a value an agent can act on, not a crash.
+    from content_server_mcp.server import build_server
+
+    result = asyncio.run(build_server(service).call_tool("cs_sync_now", {"mode": "everything"}))
+    assert result.structured_content is not None
+    assert result.structured_content["ok"] is False
+    assert result.structured_content["error"]["code"] == "invalid_request"
