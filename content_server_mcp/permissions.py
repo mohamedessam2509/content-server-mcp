@@ -97,11 +97,31 @@ class PermissionMirror:
         names.extend(group.lower() for group in self.identity.groups)
         return tuple(dict.fromkeys(names))
 
+    def subject_ids(self) -> frozenset[int]:
+        """The member ids an ACL entry can match for this identity.
+
+        This is the primary key in 26.4: ``right_id`` is what the permissions
+        call returns, and there is no name beside it.
+        """
+        ids: set[int] = set()
+        if self.identity.user_id is not None:
+            ids.add(self.identity.user_id)
+        ids.update(self.identity.group_ids)
+        return frozenset(ids)
+
     # ---- evaluation ---------------------------------------------------
 
     def rights_for(self, entries: Iterable[PermissionEntry]) -> frozenset[str]:
-        """Union of every right granted to this identity, its groups, or public."""
+        """Union of every right granted to this identity, its groups, or public.
+
+        An entry matches when its ``right_id`` is one of the identity's member
+        ids, or - for a response that carried names - when its name matches the
+        identity or one of its groups. Both checks are needed: 26.4 answers with
+        ids only, while an expanded entry or an operator-supplied ACL may carry
+        names.
+        """
         subjects = set(self.subjects())
+        subject_ids = self.subject_ids()
         rights: set[str] = set()
         for entry in entries:
             kind = entry.kind.lower()
@@ -109,9 +129,8 @@ class PermissionMirror:
             if kind in PUBLIC_KINDS or name in PUBLIC_KINDS:
                 rights.update(right.lower() for right in entry.rights)
                 continue
-            if kind == "group":
-                if name in subjects:
-                    rights.update(right.lower() for right in entry.rights)
+            if entry.right_id is not None and entry.right_id in subject_ids:
+                rights.update(right.lower() for right in entry.rights)
                 continue
             if name in subjects:
                 rights.update(right.lower() for right in entry.rights)

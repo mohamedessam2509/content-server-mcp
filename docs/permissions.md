@@ -47,7 +47,7 @@ Group entries are most of a real ACL. To evaluate them the connector needs the
 identity's group list, and Content Server has no cheap "groups of another user"
 call.
 
-The tempting shortcut is `GET /api/v2/me`, which returns the *authenticated*
+The tempting shortcut is `GET /api/v1/auth`, which returns the *authenticated*
 user's groups - and in mirror mode the authenticated user is the service account,
 not the mirrored identity. Using it would hand the mirrored identity the service
 account's groups: a silent over-grant, the worst kind of permission bug.
@@ -55,14 +55,37 @@ account's groups: a silent over-grant, the worst kind of permission bug.
 So:
 
 1. if `CSM_IDENTITY_GROUPS` is set, those are used;
-2. otherwise, if the authenticated user **is** the mirrored identity, `/me`
-   groups are used (they are genuinely about that identity);
+2. otherwise, if the authenticated user **is** the mirrored identity,
+   `GET /api/v1/auth` plus `GET /api/v2/members/memberof` are used (they are
+   genuinely about that identity, and they bring the member ids with them);
 3. otherwise the group list stays empty, a warning is logged, and group entries
    simply never match - which denies rather than grants.
 
 Set `CSM_IDENTITY_GROUPS=Legal,Records Managers` when mirroring another identity.
-A future version can resolve memberships through the member/permission endpoints
-once that has been verified on a real instance.
+
+## Matching an entry: ids first, names second
+
+Content Server 26.4 answers `GET /v2/nodes/{id}/permissions` with entries like
+
+```json
+{"permissions": "see,see_contents", "right_id": 12, "type": "owner"}
+```
+
+There is no member name. So an entry is matched by `right_id` against the
+identity's member ids - `CSM_IDENTITY_ID` for the user, `CSM_IDENTITY_GROUP_IDS`
+for its groups - and, when a response does carry a name (an expanded entry, or a
+simulator), by that name too. Public entries (`type: "public"`) apply to
+everyone.
+
+This is why mirror mode on 26.4 needs ids and not just names: a mirror configured
+with names alone matches no entry and fails closed. It says so in the log and in
+`cs_whoami` rather than quietly returning nothing.
+
+The rights in `permissions` are a **comma separated string**, not a list. A
+parser that expects a list reads every entry as "no rights", which is a
+fail-closed mirror denying everything - a bug that looks like a permission
+problem rather than a parsing problem, which is why there is a test for the exact
+26.4 entry shape in `tests/test_client.py`.
 
 ## Freshness
 

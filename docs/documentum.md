@@ -30,7 +30,7 @@ tools unchanged. That is the extension point: a `DocumentumClient` plus a second
 | children | `GET /api/v2/nodes/{id}/nodes` | `GET .../objects/{id}/objects` (folder) or a DQL query |
 | versions | `GET .../versions` | `GET .../objects/{id}/versions` |
 | content | `GET .../renditions/content` | `GET .../objects/{id}/content-media?format=...` |
-| search | `POST /api/v2/search` (`where`, `regions`) | `GET .../objects?dql=...` |
+| search | `POST /api/v2/search` (one LQL `where` clause) | `GET .../objects?dql=...` |
 | ACL | `fields=permissions` on the node | `GET .../objects/{id}/acl` + `.../acl/entries` |
 
 ## What does not

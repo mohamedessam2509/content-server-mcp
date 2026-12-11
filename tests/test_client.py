@@ -63,6 +63,8 @@ def make_client(responses: list[dict[str, Any]]) -> tuple[ContentServerClient, F
     return ContentServerClient(settings, transport), transport  # type: ignore[arg-type]
 
 
+# A node exactly as 26.4 publishes it: properties plus the latest version, which
+# is where size and mime type live. There is no version count in either block.
 NODE = {
     "results": {
         "data": {
@@ -70,15 +72,21 @@ NODE = {
                 "id": 3001,
                 "name": "Records Retention Policy 2026.pdf",
                 "type": 144,
-                "subtype": 0,
                 "parent_id": 2001,
-                "mime_type": "application/pdf",
-                "size": 190120,
+                "container": False,
                 "modify_date": "2026-11-11T05:10:22+00:00",
+                "create_date": "2026-05-01T00:00:00+00:00",
                 "owner": "admin",
                 "description": "Retention periods",
-                "version_count": 2,
-            }
+                "versionable": True,
+            },
+            "versions": {
+                "version_number": 2,
+                "file_name": "Records Retention Policy 2026.pdf",
+                "file_size": 190120,
+                "mime_type": "application/pdf",
+                "create_date": "2026-11-11T05:10:22+00:00",
+            },
         }
     }
 }
@@ -159,97 +167,174 @@ def test_container_detection_prefers_the_flag() -> None:
 # ---- requests -------------------------------------------------------------
 
 
-def test_get_node_requests_properties_and_permissions_on_demand() -> None:
+def test_get_node_asks_for_properties_and_the_latest_version() -> None:
     client, transport = make_client([NODE, NODE])
     client.get_node(3001)
     client.get_node(3001, include_permissions=True)
     first = transport.calls[0]
     second = transport.calls[1]
     assert first[1] == "/api/v2/nodes/3001"
-    assert first[2]["params"] == [("fields", "properties")]
+    # size and mime type are version facts in 26.4, so the latest version is
+    # requested alongside the properties.
+    assert first[2]["params"] == [("fields", "properties"), ("fields", "versions.element(0)")]
     assert ("fields", "permissions") in second[2]["params"]
 
 
-def test_search_sends_form_parameters_and_scopes_by_region() -> None:
-    payload = {"results": {"collection": [], "total": 0}}
+def test_search_sends_one_lql_clause_and_no_query_or_regions_field() -> None:
+    payload = {"results": [], "collection": {"paging": {"total_count": 0}}}
     client, transport = make_client([payload])
     client.search(query="contract", parent_id=2002, limit=500, page=2)
     _, path, kwargs = transport.calls[0]
     form = kwargs["form"]
     assert path == "/api/v2/search"
-    assert form["query"] == "contract"
-    assert form["regions"] == "{OTDataID:2002}"
+    assert form["where"] == "contract AND OTLocation:2002"
+    assert "query" not in form
+    assert "regions" not in form
     assert form["page"] == "2"
     assert int(form["limit"]) <= 100  # capped by max_search_limit
 
 
-def test_search_pagination_from_links() -> None:
+def test_lql_where_keeps_an_or_clause_together() -> None:
+    from content_server_mcp.client import lql_where
+
+    assert lql_where(where="OTName:a OR OTName:b", parent_id=2000) == (
+        "(OTName:a OR OTName:b) AND OTLocation:2000"
+    )
+    assert lql_where(where="{OTModifiedDate:2026-01-01..}") == "{OTModifiedDate:2026-01-01..}"
+    assert lql_where() is None
+
+
+def test_search_pagination_from_the_paging_block() -> None:
     payload = {
-        "results": {
-            "collection": [{"properties": {"id": 1, "name": "a"}}],
-            "links": [{"rel": "next", "href": "?page=3&limit=10"}],
-        }
+        "results": [{"data": {"properties": {"id": 1, "name": "a"}}}],
+        "collection": {"paging": {"total_count": 25, "page_total": 3, "page": 2, "limit": 10}},
     }
     client, _ = make_client([payload])
     page = client.search(query="a", limit=10, page=2)
+    assert page.total == 25
     assert page.has_more is True
     assert page.next_page == 3
 
 
-def test_search_pagination_from_total_when_links_are_absent() -> None:
-    payload = {"results": {"collection": [{"properties": {"id": 1, "name": "a"}}], "total": 5}}
+def test_search_pagination_from_total_when_page_total_is_absent() -> None:
+    payload = {
+        "results": [{"data": {"properties": {"id": 1, "name": "a"}}}],
+        "collection": {"paging": {"total_count": 5}},
+    }
     client, _ = make_client([payload])
     page = client.search(query="a", limit=1, page=1)
     assert page.has_more is True
     assert page.next_page == 2
 
 
-def test_list_versions_sorts_and_collects_rendition_types() -> None:
+def test_list_children_reads_the_results_array() -> None:
     payload = {
-        "results": {
-            "collection": [
-                {
-                    "properties": {
+        "results": [
+            {"data": {"properties": {"id": 1, "name": "Policies", "container": True}}},
+            {"data": {"properties": {"id": 2, "name": "Contracts", "container": True}}},
+        ],
+        "collection": {"paging": {"total_count": 2, "page_total": 1}},
+    }
+    client, _ = make_client([payload])
+    page = client.list_children(2000)
+    assert [node.name for node in page.nodes] == ["Policies", "Contracts"]
+    assert page.total == 2
+    assert page.has_more is False
+
+
+def test_list_versions_reads_the_versions_block() -> None:
+    payload = {
+        "results": [
+            {
+                "data": {
+                    "versions": {
                         "version_number": 2,
-                        "name": "doc.pdf",
-                        "modify_date": "2026-02-01",
-                    },
-                    "renditions": {"collection": [{"type": "pdf"}, {"type": "thumb"}]},
-                },
-                {
-                    "properties": {
-                        "version_number": 1,
-                        "name": "doc.pdf",
-                        "modify_date": "2026-01-01",
+                        "file_name": "doc.pdf",
+                        "file_size": 190120,
+                        "mime_type": "application/pdf",
+                        "create_date": "2026-02-01T00:00:00Z",
+                        "owner_id": 101,
                     }
-                },
-            ]
-        }
+                }
+            },
+            {
+                "data": {
+                    "versions": {
+                        "version_number": 1,
+                        "file_name": "doc.pdf",
+                        "file_size": 184320,
+                        "mime_type": "application/pdf",
+                        "create_date": "2026-01-01T00:00:00Z",
+                        "owner_id": 101,
+                    }
+                }
+            },
+        ],
+        "collection": [{"paging": [{"page_total": 1}]}],
     }
     client, _ = make_client([payload])
     versions = client.list_versions(3001)
     assert [version.version_number for version in versions] == [1, 2]
-    assert versions[1].rendition_types == ("pdf", "thumb")
+    assert versions[1].name == "doc.pdf"
+    assert versions[1].size == 190120
+    assert versions[1].mime_type == "application/pdf"
+    assert versions[1].created_by == "101"
 
 
-def test_permissions_parsing_accepts_dict_and_list_shapes() -> None:
+def test_list_versions_follows_page_total() -> None:
+    page_one = {
+        "results": [{"data": {"versions": {"version_number": 1, "file_name": "d.pdf"}}}],
+        "collection": [{"paging": [{"page_total": 2}]}],
+    }
+    page_two = {
+        "results": [{"data": {"versions": {"version_number": 2, "file_name": "d.pdf"}}}],
+        "collection": [{"paging": [{"page_total": 2}]}],
+    }
+    client, transport = make_client([page_one, page_two])
+    versions = client.list_versions(3001)
+    assert [version.version_number for version in versions] == [1, 2]
+    assert len(transport.calls) == 2
+
+
+def test_permissions_parse_the_26_4_entry_shape() -> None:
     payload = {
         "results": {
             "data": {
-                "properties": {"id": 1, "name": "x"},
                 "permissions": [
-                    {"name": "Legal", "type": "group", "permissions": ["SEE", "see_contents"]},
-                    {"owner": "alice", "permissions": [{"name": "edit_attributes"}]},
-                ],
+                    {"permissions": "see,see_contents", "right_id": 12, "type": "group"},
+                    {"permissions": "see, see_contents,edit_attributes", "right_id": 7, "type": "owner"},
+                    {"permissions": "see", "right_id": 99, "type": "public"},
+                ]
+            }
+        }
+    }
+    client, transport = make_client([payload])
+    entries = client.get_permissions(1)
+    assert transport.calls[0][1] == "/api/v2/nodes/1/permissions"
+    assert entries[0].kind == "group"
+    assert entries[0].rights == ("see", "see_contents")
+    assert entries[0].right_id == 12
+    # no name comes back in 26.4, so the id is what a log line can show
+    assert entries[0].name == "12"
+    assert entries[1].kind == "user"
+    assert entries[1].rights == ("edit_attributes", "see", "see_contents")
+    assert entries[2].kind == "public"
+
+
+def test_permissions_use_a_name_when_the_response_has_one() -> None:
+    payload = {
+        "results": {
+            "data": {
+                "permissions": [
+                    {"permissions": ["see"], "right_id": 12, "type": "group", "name": "Legal"}
+                ]
             }
         }
     }
     client, _ = make_client([payload])
     entries = client.get_permissions(1)
-    assert entries[0].kind == "group"
-    assert entries[0].rights == ("see", "see_contents")
-    assert entries[1].name == "alice"
-    assert entries[1].rights == ("edit_attributes",)
+    assert entries[0].name == "Legal"
+    assert entries[0].rights == ("see",)
 
 
 def test_whoami_reports_capability_unsupported_when_endpoint_is_missing() -> None:
@@ -271,18 +356,73 @@ def test_whoami_reports_capability_unsupported_when_endpoint_is_missing() -> Non
         client.whoami()
 
 
-def test_audit_events_parse_and_sort_fields() -> None:
+def test_audit_events_read_the_audit_block() -> None:
     payload = {
         "results": {
-            "collection": [
-                {"type": "addversion", "audit_date": "2026-01-01T00:00:00Z", "user_name": "alice"},
-                {"event_type": "delete", "date": "2026-02-01T00:00:00Z"},
-                {"type": "ignored-no-date"},
-            ]
-        }
+            "data": {
+                "audit": [
+                    {
+                        "id": 1,
+                        "audit_date": "2026-01-01T00:00:00Z",
+                        "event_type": 2,
+                        "user_id": 101,
+                        "target_user_id": 0,
+                        "audit_name": "doc.pdf",
+                    },
+                    {"id": 2, "audit_date": "2026-02-01T00:00:00Z", "event_type": 4},
+                    {"id": 3, "event_type": 1},
+                ]
+            }
+        },
+        "collection": {"paging": {"total_count": 3}},
     }
     client, _ = make_client([payload])
     events = client.audit_events(3001)
-    assert [event.event_type for event in events] == ["addversion", "delete"]
-    assert events[0].user == "alice"
+    assert [event.event_type for event in events] == ["2", "4"]
+    assert events[0].user == "101"
     assert events[1].user is None
+    assert events[0].event_id == 1
+
+
+def test_whoami_reads_the_identity_and_the_groups() -> None:
+    identity = {"data": {"id": 100, "name": "admin", "display_name": "Admin", "type": 1}}
+    groups = {
+        "results": [
+            {"data": {"properties": {"id": 104, "name": "Administrators", "type": 2}}},
+            {"data": {"properties": {"id": 105, "name": "Legal", "type": 2}}},
+        ]
+    }
+    client, transport = make_client([identity, groups])
+    me = client.whoami()
+    assert transport.calls[0][1] == "/api/v1/auth"
+    assert transport.calls[1][1] == "/api/v2/members/memberof"
+    assert me["user"] == "admin"
+    assert me["id"] == 100
+    assert me["groups"] == ["Administrators", "Legal"]
+    assert me["group_ids"] == [104, 105]
+    assert me["groups_error"] is None
+
+
+def test_whoami_reports_a_group_lookup_failure_without_losing_the_identity() -> None:
+    identity = {"data": {"id": 100, "name": "admin", "display_name": "Admin"}}
+
+    class NoGroups(FakeTransport):
+        def get(self, path: str, **kwargs: Any) -> Response:
+            if path.endswith("/memberof"):
+                from content_server_mcp.errors import CapabilityUnsupported
+
+                raise CapabilityUnsupported("groups", "not permitted")
+            return super().get(path, **kwargs)
+
+    settings = Settings.from_env(
+        {
+            "CSM_BASE_URL": "https://cs.example.com/otcs/cs.exe",
+            "CSM_USERNAME": "a",
+            "CSM_PASSWORD": "b",
+        }
+    )
+    client = ContentServerClient(settings, NoGroups([identity]))  # type: ignore[arg-type]
+    me = client.whoami()
+    assert me["user"] == "admin"
+    assert me["groups"] == []
+    assert me["groups_error"] is not None

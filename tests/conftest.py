@@ -84,17 +84,27 @@ def service(settings: Settings) -> ConnectorService:
 
 @pytest.fixture
 def mirrored_service(
-    sim: SimulatorServer, make_settings: Callable[..., Settings]
+    sim: SimulatorServer,
+    repository: Repository,
+    make_settings: Callable[..., Settings],
 ) -> Callable[..., ConnectorService]:
     """Services that authenticate as admin but mirror another identity's ACLs."""
     created: list[ConnectorService] = []
 
     def make(user: str, groups: str = "", **overrides: str) -> ConnectorService:
+        # 26.4 ACL entries identify a member by id, not by name, so a mirrored
+        # identity needs its member id (and its groups' ids) configured - exactly
+        # what an operator has to supply against a real server.
+        group_ids = ",".join(
+            str(repository.member_id(group)) for group in groups.split(",") if group.strip()
+        )
         settings = make_settings(
             sim.base_url,
             CSM_PERMISSION_MODE="mirror",
             CSM_IDENTITY_USER=user,
             CSM_IDENTITY_GROUPS=groups,
+            CSM_IDENTITY_ID=str(repository.member_id(user)),
+            CSM_IDENTITY_GROUP_IDS=group_ids,
             **overrides,
         )
         instance = ConnectorService.from_settings(settings)

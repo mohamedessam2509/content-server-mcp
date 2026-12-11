@@ -25,7 +25,13 @@ Live search against Content Server.
 | --- | --- | --- |
 | `query` | string | full-text query, uses the server's own index |
 | `where` | string | Content Server search syntax, e.g. `{OTName:contract*}` or `{OTModifiedDate:2026-01-01..}` |
-| `parent_id` | int | scope to a container (sent as `regions={OTDataID:<id>}`) |
+
+`query`, `where` and `parent_id` are folded into **one** LQL clause, because
+26.4's `POST /v2/search` has no separate `query` or `regions` parameter:
+`cs_search(query="contract", parent_id=2002)` sends
+`where=contract AND OTLocation:2002`. A `where` that contains `or` is wrapped in
+parentheses first, so it cannot swallow the folder scope.
+| `parent_id` | int | scope to a container and its subfolders (sent inside the LQL clause as `OTLocation:<id>`) |
 | `limit` | int | default 25, capped by `CSM_MAX_SEARCH_LIMIT` |
 | `page` | int | 1-based |
 
@@ -43,8 +49,12 @@ which is why the lag is in the answer.
 ## `cs_get_node`
 
 `node_id` → `node` with `id`, `name`, `type`, `subtype`, `parent_id`, `mime_type`,
-`size`, `modified_at`, `created_at`, `owner`, `description`, `version_count`,
-`container`.
+`size`, `modified_at`, `created_at`, `owner`, `description`, `container`.
+
+`size` and `mime_type` come from the node's latest version, because 26.4 does not
+carry them on the node properties. `version_count` is reported only when the
+release sends one: it is not a 26.4 node property, and `cs_list_versions` is the
+exact answer.
 
 ## `cs_list_children`
 
@@ -124,7 +134,8 @@ pass holds the lock.
 
 ## `cs_whoami`
 
-Configured identity, upstream identity (when `/api/v2/me` exists), `auth_mode`,
+Configured identity, upstream identity (`GET /api/v1/auth`, plus group ids from
+`/api/v2/members/memberof`), `auth_mode`,
 `permission_mode`, `base_url`, and `upstream_error` when identity resolution
 failed.
 

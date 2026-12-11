@@ -28,8 +28,8 @@ has nothing on this"* from *"I am broken"*.
    └───────────────────┘      └────────────────────┘
 ```
 
-Status: **alpha**. It has never been run against a live Content Server by its
-author - see [Honest limits](#honest-limits). Everything it claims is exercised
+Status: **alpha**. It targets Content Server **26.4** and has never been run
+against a live Content Server by its author - see [Honest limits](#honest-limits). Everything it claims is exercised
 against a built-in simulator, which implements the same REST subset with real
 ACL evaluation, pagination and injected faults.
 
@@ -253,61 +253,89 @@ check health before telling anyone the repository has nothing on a topic.
 
 ## The REST surface it uses
 
-Every path lives in `content_server_mcp/endpoints.py`, once, because the REST
-surface differs between Content Server releases and one deployment may sit
-behind a different `otcs` context path.
+**Primary target: OpenText Content Server 26.4.** The endpoint map, the payload
+shapes and the tests were checked against the published 26.4 REST API
+specification ("Content Server Rest API" 2.1.0, OAS 3.0, developer.opentext.com)
+and its Implementation Notes. Everything below is the call 26.4 documents, with
+the shape that call returns.
 
-| Purpose | Call | Source |
+Every path lives in `content_server_mcp/endpoints.py`, once, because one
+deployment may sit behind a different `otcs` context path.
+
+| Purpose | Call in 26.4 | What comes back |
 | --- | --- | --- |
-| ticket login | `POST /api/v1/auth` (form `username`, `password`) → `{"ticket": ...}`, then header `OTCSTicket` | public REST API examples |
-| identity | `GET /api/v2/me` (not on every release; falls back to `CSM_IDENTITY_USER`) | - |
-| node | `GET /api/v2/nodes/{id}?fields=properties[&fields=permissions]` | OpenText REST API v2 |
-| children | `GET /api/v2/nodes/{id}/nodes?page=&limit=&fields=properties` | OpenText REST API v2 |
-| versions | `GET /api/v2/nodes/{id}/versions` | OpenText REST API v2 |
-| renditions | `GET /api/v2/nodes/{id}/versions/{n}/renditions[/content?rendition_type=]` | Postman collection of the same API |
-| search | `POST /api/v2/search` (form `query`, `where`, `regions`, `page`, `limit`) | OpenText forums + Postman collection |
-| audit | `GET /api/v2/nodes/{id}/audit?where_audit_date_start=...` | OpenText REST API v2 |
-| OTDS ticket | `POST /otdsws/v1/authentication/credentials` | public REST API examples |
-| OTDS token | `POST /otdsws/oauth2/token` (client credentials) | public REST API examples |
+| ticket login | `POST /api/v1/auth` form `username`, `password` | `{"ticket": ...}`, then header `OTCSTicket` |
+| identity | `GET /api/v1/auth` (there is no `/v2/me` in 26.4) | `{"data": {id, name, display_name, ...}}` |
+| groups | `GET /api/v2/members/memberof` | `results[]` of member objects with `id` and `name` |
+| node | `GET /api/v2/nodes/{id}?fields=properties&fields=versions.element(0)` | `results.data.properties` + latest `versions` |
+| children | `GET /api/v2/nodes/{id}/nodes?page=&limit=&fields=properties&fields=versions.element(0)` | `results[]` + `collection.paging` |
+| versions | `GET /api/v2/nodes/{id}/versions?order=asc&page=&limit=` | `results[].data.versions` + `collection[].paging[]` |
+| renditions | `GET /api/v2/nodes/{id}/versions/{n}/renditions` | `data[]` with `rendition_type` |
+| rendition bytes | `GET .../renditions/content?rendition_type=<kind>` (`rendition_type` is required) | the file |
+| search | `POST /api/v2/search` form `where`, `page`, `limit`, `sort`, `select` | `results[].data.properties` + `collection.paging.total_count` |
+| permissions | `GET /api/v2/nodes/{id}/permissions` | `results.data.permissions[]` of `{permissions, right_id, type}` |
+| audit | `GET /api/v2/nodes/{id}/audit?page=&limit=&where_audit_date_start=&where_audit_date_end=` | `results.data.audit[]` |
+| OTDS ticket | `POST /otdsws/v1/authentication/credentials` | `{"ticket": ...}` |
+| OTDS token | `POST /otdsws/oauth2/token` (client credentials) | `{"access_token": ...}` |
 
-The client normalises the envelope shapes that vary between releases
-(`results.data`, `results.collection`, flat objects) and treats anything it
-cannot read as a `protocol_error` with the URL attached - never as "no results".
+Three details of that specification shape this connector more than the rest:
+
+* **Search takes one LQL clause.** There is no `query` parameter and no
+  `regions` parameter on `POST /v2/search`: free text and folder scoping both go
+  inside `where` (`OTLocation:<id>` for a folder). The connector builds that
+  clause for you from `query`, `where` and `parent_id`. `GET /v2/search` is
+  marked deprecated in 26.4, so the POST form is used.
+* **A permission entry is `{permissions: "see,see_contents", right_id: 12,
+  type: "owner"}`** - the rights are a comma separated string and the member is
+  an id with no name beside it. Mirror mode therefore matches on the member id.
+* **Size and mime type are version facts, not node properties.** A node read asks
+  for the latest version (`fields=versions.element(0)`) to get them.
+
+The client accepts the older `results.collection` envelope as well as the 26.4
+shapes, and treats anything it cannot read as a `protocol_error` with the URL
+attached - never as "no results".
 
 ## Honest limits
 
 Written down because a connector that hides these is worse than one that has
 them.
 
-1. **No live instance was used.** Every endpoint above follows the published
-   REST API and public examples, but this code has only ever been exercised
-   against the built-in simulator. Endpoint shapes, the `where` syntax and the
-   search `regions` scoping are the most likely places to need adjustment on
-   your release. [docs/live-instance-checklist.md](docs/live-instance-checklist.md)
-   is the ordered list of things to verify first - each one is a single
-   `curl` and a one-line config or code change.
-2. **`/api/v2/me` is not on every release.** When it is missing, the connector
-   reports `capability_unsupported` and mirror mode needs `CSM_IDENTITY_USER`
-   (plus `CSM_IDENTITY_GROUPS` if you rely on group ACLs). It will not guess an
-   identity.
-3. **Read-only.** No upload, move, delete or re-permission. Deliberate: an agent
+1. **No live 26.4 instance was used.** The endpoint map, payload shapes and
+   field names were read out of OpenText's own 26.4 specification and
+   Implementation Notes, and the simulator now answers in exactly those shapes -
+   but no request in this repository has been sent to a real Content Server.
+   [docs/live-instance-checklist.md](docs/live-instance-checklist.md) lists, in
+   order, the calls to confirm first and what a mismatch means. Each one is a
+   single `curl` and, at most, a one-line change.
+2. **The LQL `where` syntax is verified only where OpenText documents it.** The
+   specification shows `where` as an LQL clause (its own example is
+   `test or OTSubType: 189`) and lists `OTLocation` among the regions; the
+   delta sync's `{OTModifiedDate:<from>..<to>}` form is the widely used one from
+   OpenText's forums, not from the specification. If it does not filter on your
+   release, delta sync degrades to the full walk - `cs_sync_status` says so.
+3. **Mirror mode needs member ids on 26.4.** An ACL entry carries `right_id` and
+   no name, so `CSM_IDENTITY_USER` alone cannot match an entry. Set
+   `CSM_IDENTITY_ID` (and `CSM_IDENTITY_GROUP_IDS`, or `CSM_IDENTITY_GROUPS`
+   when the response does carry names). Without them the mirror fails closed:
+   every gate denies, and `cs_whoami` / the logs say why.
+4. **Read-only.** No upload, move, delete or re-permission. Deliberate: an agent
    that can write to a records repository needs a different authority model.
-4. **Metadata, not content, in the mirror.** The mirror holds names, properties
+5. **Metadata, not content, in the mirror.** The mirror holds names, properties
    and ACLs. It does not index document text, so `cs_local_search` searches
    metadata; full-text questions go through `cs_search` and Content Server's own
    index.
-5. **One Content Server per process.** No multi-repository routing yet.
-6. **Documentum is a designed extension point, not an implementation.** The
+6. **One Content Server per process.** No multi-repository routing yet.
+7. **Documentum is a designed extension point, not an implementation.** The
    `Source` boundary and the mapping problems are written up in
    [docs/documentum.md](docs/documentum.md); shipping a half-working second
    backend would be worse than shipping one that works.
-7. **Sync is single-writer.** One pass at a time per process; a second pass gets
+8. **Sync is single-writer.** One pass at a time per process; a second pass gets
    `sync_busy` rather than corrupting the cursor.
 
 ## Tests
 
 ```bash
-python -m pytest -q                       # 153 tests, ~45s
+python -m pytest -q                       # 159 tests, ~45s
 python -m pytest -q -m "not slow"         # skip the subprocess test
 python -m pytest -q --cov=content_server_mcp --cov-report=term-missing
 ```

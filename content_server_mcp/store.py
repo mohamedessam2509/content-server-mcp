@@ -483,11 +483,13 @@ def _parse_acl(raw: str | None) -> tuple[PermissionEntry, ...]:
     for item in payload if isinstance(payload, list) else []:
         if not isinstance(item, dict):
             continue
+        raw_id = item.get("right_id")
         entries.append(
             PermissionEntry(
                 name=str(item.get("name", "")),
                 kind=str(item.get("kind", "user")),
                 rights=tuple(str(right) for right in item.get("rights", [])),
+                right_id=raw_id if isinstance(raw_id, int) else None,
             )
         )
     return tuple(entries)

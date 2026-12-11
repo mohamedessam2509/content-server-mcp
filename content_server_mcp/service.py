@@ -312,21 +312,26 @@ class ConnectorService:
 
 
 def _resolve_groups(client: ContentServerClient, identity: Identity) -> Identity:
-    """Fill in the identity's group list, but only from a source that is about it.
+    """Fill in the identity's member ids and groups, but only from a source about it.
 
-    ``/api/v2/me`` describes the *authenticated* user. In mirror mode the
-    authenticated user is usually a service account, so its groups say nothing
-    about the identity being mirrored. Trusting them would silently grant the
-    wrong group ACLs, which is exactly the kind of quiet wrongness a permission
-    layer must not have: the only safe default is to leave the groups empty
-    (group entries then never match, so nothing is granted) and say so.
+    ``GET /api/v1/auth`` and ``GET /api/v2/members/memberof`` describe the
+    *authenticated* user. In mirror mode the authenticated user is usually a
+    service account, so its ids and groups say nothing about the identity being
+    mirrored. Trusting them would grant the wrong ACLs, which is exactly the kind
+    of quiet wrongness a permission layer must not have: when the names differ,
+    nothing is filled in and the caller is told to set CSM_IDENTITY_ID and
+    CSM_IDENTITY_GROUPS explicitly.
+
+    The id matters as much as the name here. 26.4 ACL entries carry ``right_id``
+    and no name, so without the id a mirrored identity matches no entry at all
+    and every gate fails closed.
     """
     try:
         me = client.whoami()
     except ConnectorError as exc:
         logger.warning(
-            "cannot resolve groups for %s (%s); group ACL entries will not match. "
-            "Set CSM_IDENTITY_GROUPS to list them explicitly.",
+            "cannot resolve the upstream identity for %s (%s); ACL entries will only match "
+            "by name. Set CSM_IDENTITY_ID / CSM_IDENTITY_GROUPS explicitly.",
             identity.user,
             exc.code,
         )
@@ -334,20 +339,27 @@ def _resolve_groups(client: ContentServerClient, identity: Identity) -> Identity
 
     authenticated = (me.get("user") or "").lower()
     if authenticated and authenticated == (identity.user or "").lower():
-        groups = tuple(me.get("groups") or ())
+        groups = tuple(identity.groups) or tuple(me.get("groups") or ())
+        group_ids = tuple(identity.group_ids) or tuple(me.get("group_ids") or ())
         logger.info(
-            "resolved %d groups for %s from the upstream session", len(groups), identity.user
+            "resolved identity %s: id=%s, %d groups (%d ids) from the upstream session",
+            identity.user,
+            me.get("id"),
+            len(groups),
+            len(group_ids),
         )
         return Identity(
             user=identity.user,
             groups=groups,
             display_name=identity.display_name or me.get("display_name"),
+            user_id=identity.user_id if identity.user_id is not None else me.get("id"),
+            group_ids=group_ids,
         )
 
     logger.warning(
         "the connector authenticates as %r but mirrors %r, and Content Server has no "
-        "cheap 'groups of another user' call; group ACL entries will not match until "
-        "CSM_IDENTITY_GROUPS is set",
+        "cheap 'groups of another user' call; ACL entries will only match by name until "
+        "CSM_IDENTITY_ID and CSM_IDENTITY_GROUPS / CSM_IDENTITY_GROUP_IDS are set",
         authenticated or "an unknown user",
         identity.user,
     )

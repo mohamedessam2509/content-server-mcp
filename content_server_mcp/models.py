@@ -108,17 +108,32 @@ class Rendition:
 class PermissionEntry:
     """One ACL entry as Content Server stores it.
 
-    ``name`` is the user or group name, ``kind`` is ``user``, ``group`` or
-    ``public``, and ``rights`` are lower-cased Content Server right names
-    (``see``, ``see_contents``, ``edit_attributes``, ...).
+    Content Server 26.4 returns an entry as ``{"permissions": "see,see_contents",
+    "right_id": 12, "type": "owner"}``: the rights are a comma separated string,
+    the member is an **id**, and no member name is included. ``right_id`` is
+    therefore the reliable handle and is what the mirror matches on; ``name`` is
+    kept because it is what an operator and a log line can read, and because a
+    deployment that expands the entry upstream can still supply it. When the
+    upstream does not send a name, ``name`` falls back to the numeric id.
+
+    ``kind`` is ``user``, ``group`` or ``public``; ``rights`` are lower-cased
+    Content Server right names (``see``, ``see_contents``, ...).
     """
 
     name: str
     kind: str
     rights: tuple[str, ...] = ()
+    right_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {"name": self.name, "kind": self.kind, "rights": list(self.rights)}
+        return _clean(
+            {
+                "name": self.name,
+                "kind": self.kind,
+                "rights": list(self.rights),
+                "right_id": self.right_id,
+            }
+        )
 
 
 @dataclass(frozen=True)
@@ -145,11 +160,21 @@ class SearchPage:
 
 @dataclass(frozen=True)
 class AuditEvent:
+    """One audit row.
+
+    Content Server 26.4 returns ``{"audit_date", "event_type", "id", "user_id",
+    "target_user_id", "audit_name", ...}``: the event type is an integer whose
+    enum is not published, and the actor is a user **id**. Both are passed
+    through unchanged (as strings) rather than translated into names this
+    connector cannot verify.
+    """
+
     node_id: int
     event_type: str
     occurred_at: str
     user: str | None = None
     version_number: int | None = None
+    event_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return _clean(
@@ -159,6 +184,7 @@ class AuditEvent:
                 "occurred_at": self.occurred_at,
                 "user": self.user,
                 "version_number": self.version_number,
+                "event_id": self.event_id,
             }
         )
 

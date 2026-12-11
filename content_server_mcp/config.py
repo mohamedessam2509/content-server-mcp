@@ -101,17 +101,27 @@ class Identity:
     ACL for an unknown identity. ``groups`` are the Content Server group names
     the identity belongs to; when empty and mirror mode is on, the connector
     resolves them upstream once at startup.
+
+    ``user_id`` and ``group_ids`` exist because Content Server 26.4 identifies an
+    ACL member by id, not by name: ``GET /v2/nodes/{id}/permissions`` returns
+    ``right_id`` and no name at all. Matching on the id is exact; matching on a
+    name is only possible when something upstream expanded the entry. Both are
+    optional, and an identity with neither id still works in passthrough mode.
     """
 
     user: str | None = None
     groups: tuple[str, ...] = ()
     display_name: str | None = None
+    user_id: int | None = None
+    group_ids: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "user": self.user,
             "groups": list(self.groups),
             "display_name": self.display_name,
+            "user_id": self.user_id,
+            "group_ids": list(self.group_ids),
         }
 
 
@@ -207,10 +217,30 @@ class Settings:
             raise ConfigError("CSM_SYNC_ROOTS must contain at least one container node id")
 
         groups_raw = get("IDENTITY_GROUPS", "") or ""
+        user_id_raw = (get("IDENTITY_ID") or "").strip()
+        user_id: int | None = None
+        if user_id_raw:
+            try:
+                user_id = int(user_id_raw)
+            except ValueError as exc:
+                raise ConfigError(
+                    f"CSM_IDENTITY_ID must be a Content Server member id, got {user_id_raw!r}"
+                ) from exc
+        group_ids_raw = get("IDENTITY_GROUP_IDS", "") or ""
+        group_ids: list[int] = []
+        for chunk in _csv(group_ids_raw):
+            try:
+                group_ids.append(int(chunk))
+            except ValueError as exc:
+                raise ConfigError(
+                    f"CSM_IDENTITY_GROUP_IDS must be comma separated member ids, got {chunk!r}"
+                ) from exc
         identity = Identity(
             user=(get("IDENTITY_USER") or None),
             groups=_csv(groups_raw),
             display_name=(get("IDENTITY_DISPLAY_NAME") or None),
+            user_id=user_id,
+            group_ids=tuple(group_ids),
         )
 
         mime_raw = get("RENDITION_MIME_ALLOWLIST")

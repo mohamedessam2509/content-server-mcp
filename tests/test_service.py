@@ -27,8 +27,12 @@ def test_search_returns_visible_nodes(service: Any) -> None:
 def test_get_node_metadata(service: Any) -> None:
     node = service.get_node(3001)["node"]
     assert node["name"].startswith("Records Retention")
-    assert node["version_count"] == 2
     assert node["container"] is False
+    # size and mime type come from the latest version, because 26.4 does not put
+    # them on the node properties.
+    assert node["size"] == 190_120
+    assert node["mime_type"] == "application/pdf"
+    assert node["parent_id"] == 2001
 
 
 def test_list_children(service: Any) -> None:
@@ -99,7 +103,11 @@ def test_changes_feed(service: Any) -> None:
 def test_audit_trail(service: Any) -> None:
     events = service.audit(3001)
     assert events["count"] >= 1
-    assert {"add", "addversion"} & {event["event_type"] for event in events["events"]}
+    # 26.4 reports an integer event type and a user id; both pass through as
+    # strings rather than being mapped to names the connector cannot verify.
+    assert {"1", "2"} & {event["event_type"] for event in events["events"]}
+    assert all(event["occurred_at"] for event in events["events"])
+    assert all(event["user"] for event in events["events"])
 
 
 def test_audit_disabled_is_a_named_capability_gap(
