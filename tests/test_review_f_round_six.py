@@ -87,3 +87,53 @@ def test_a_body_that_is_not_an_object_is_one_unreadable_record() -> None:
 
     assert block_items_report(["not", "an", "object"], "versions") == ([], 1)
     assert block_items_report({"results": {"data": "not an object"}}, "audit") == ([], 1)
+
+
+# --- F05 residual: the lookahead row is reachable at the store's page cap -------
+
+
+def _mirror_documents(service: Any, count: int) -> None:
+    from content_server_mcp.models import Node
+
+    for index in range(count):
+        service.store.upsert_node(
+            Node(id=9000 + index, name=f"doc-{index:04d}.pdf", type=144), source="sync"
+        )
+
+
+def test_a_full_page_at_the_cap_still_reports_the_row_that_follows(
+    make_settings: Any,
+) -> None:
+    """The store capped retrieval at the page size, so the lookahead row was lost."""
+    from content_server_mcp.service import ConnectorService
+
+    service = ConnectorService.from_settings(make_settings("http://example.invalid/otcs/cs.exe"))
+    try:
+        _mirror_documents(service, 201)
+        page = service.local_search("", limit=200)
+        assert page["count"] == 200
+        assert page["has_more"] is True, "a full page at the cap claimed to be the whole set"
+        assert page["next_offset"] == 200
+
+        rest = service.local_search("", limit=200, offset=page["next_offset"])
+        assert rest["count"] == 1
+        assert rest["has_more"] is False
+        assert "next_offset" not in rest
+    finally:
+        service.close()
+
+
+def test_a_match_set_that_is_exactly_one_page_carries_no_continuation(
+    make_settings: Any,
+) -> None:
+    from content_server_mcp.service import ConnectorService
+
+    service = ConnectorService.from_settings(make_settings("http://example.invalid/otcs/cs.exe"))
+    try:
+        _mirror_documents(service, 200)
+        page = service.local_search("", limit=200)
+        assert page["count"] == 200
+        assert page["has_more"] is False, "the lookahead row does not exist, so nothing follows"
+        assert "next_offset" not in page
+    finally:
+        service.close()

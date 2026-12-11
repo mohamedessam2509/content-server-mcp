@@ -41,6 +41,17 @@ logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
 
+LOCAL_SEARCH_MAX_LIMIT = 200
+"""Rows one local search query returns at most.
+
+The service asks for one row more than the page it will show, because that is how
+it establishes whether a continuation exists. Capping the store at the page size
+made the lookahead row unreachable at the maximum page size, so a full page at the
+cap reported itself as the whole match set.
+"""
+
+LOCAL_SEARCH_LOOKAHEAD = 1
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS nodes (
     id            INTEGER PRIMARY KEY,
@@ -556,8 +567,12 @@ class Store:
         ``offset`` lets a caller walk past rows it will not show. The permission gate
         has to run before a page is cut, so a caller that may not see the first rows
         of a match set needs the next ones rather than an empty answer.
+
+        ``limit`` is capped at :data:`LOCAL_SEARCH_MAX_LIMIT` plus the one lookahead
+        row the service asks for. The page a caller sees is the service's business;
+        this cap only keeps one query from returning an unbounded number of rows.
         """
-        limit = max(1, min(limit, 200))
+        limit = max(1, min(limit, LOCAL_SEARCH_MAX_LIMIT + LOCAL_SEARCH_LOOKAHEAD))
         offset = max(0, offset)
         deleted_clause = "" if include_deleted else " AND n.deleted=0"
         if not query.strip():

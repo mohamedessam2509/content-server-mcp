@@ -55,6 +55,14 @@ REFRESH_LOCK_CAP = 256
 # this bounds that work rather than letting a sparse query walk the whole mirror.
 LOCAL_SEARCH_SCAN_LIMIT = 2000
 LOCAL_SEARCH_CHUNK = 100
+LOCAL_SEARCH_MAX_PAGE = 200
+"""Rows one page of a local search returns.
+
+The store caps a single query one row above this, which is the lookahead that
+establishes whether a continuation exists. Asking the store for ``limit + 1`` while
+it capped at the page size made the lookahead row unreachable at the maximum page
+size, so a full page at the cap reported itself as the whole match set.
+"""
 
 
 @dataclass
@@ -831,20 +839,26 @@ class ConnectorService:
         self._require_caller()
         self._cached_surface("cs_local_search")
         offset = max(0, offset)
+        limit = max(1, min(limit, LOCAL_SEARCH_MAX_PAGE))
         if not self.mirror.enabled:
             # One row past the page is enough to know whether there is more, so the
-            # continuation is established rather than guessed.
+            # continuation is established rather than guessed. The store's own cap
+            # allows that extra row; a page size above it would lose the lookahead.
             rows = self.store.local_search(query, limit=limit + 1, offset=offset)
             page = rows[:limit]
+            more = len(rows) > limit
             payload: dict[str, Any] = {
                 "ok": True,
                 "nodes": [row.node.to_dict() for row in page],
                 "count": len(page),
+                "limit": limit,
                 "source": "mirror",
                 "mirror_lag_seconds": self.sync.status().get("lag_seconds"),
+                # Always answered, not only when it is true: a caller that has to
+                # tell a missing key from a false one cannot read this as a contract.
+                "has_more": more,
             }
-            if len(rows) > limit:
-                payload["has_more"] = True
+            if more:
                 payload["next_offset"] = offset + len(page)
             return payload
 
@@ -906,6 +920,7 @@ class ConnectorService:
             "ok": True,
             "nodes": visible,
             "count": len(visible),
+            "limit": limit,
             "source": "mirror",
             "mirror_lag_seconds": self.sync.status().get("lag_seconds"),
             "scanned": scanned,
