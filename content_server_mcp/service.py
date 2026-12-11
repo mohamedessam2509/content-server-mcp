@@ -834,7 +834,14 @@ class ConnectorService:
         ``limit``, and an answer that says ``has_more`` without saying where to resume
         left the caller with no way to reach the rows it had just been told about.
         Every row before ``next_offset`` was scanned, shown or withheld, so continuing
-        there neither repeats nor skips a row.
+        there neither repeats nor skips a row the mirror did not change underneath it.
+
+        Paging is **best effort, not a snapshot**. An offset is a position in a live
+        mirror that sync passes keep rewriting: a pass that inserts, deletes or renames
+        rows between two pages moves the rows under the offset, so a later page can
+        repeat a row an earlier one showed or step over one that shifted. A caller that
+        needs an exact count or a consistent cut takes it from the live search, and one
+        that needs to know what moved while it read polls the change feed.
         """
         self._require_caller()
         self._cached_surface("cs_local_search")

@@ -49,15 +49,34 @@ connector drops the rows the mirrored identity may not see and counts them.
 
 Search the metadata mirror. `query` may be empty, which lists what is mirrored.
 
-Returns `nodes[]`, `count`, `source: "mirror"`, `mirror_lag_seconds`. Fast, and
-works while Content Server is unreachable - but only as fresh as the last sync,
-which is why the lag is in the answer.
+Returns `nodes[]`, `count`, `limit`, `has_more`, `source: "mirror"`,
+`mirror_lag_seconds`. Fast, and works while Content Server is unreachable - but only
+as fresh as the last sync, which is why the lag is in the answer.
 
 `offset` starts the search further into the match set, and whenever the answer says
 `has_more` it also carries `next_offset`: pass that back as `offset` to read what a
 scan-budget stop or the `limit` left behind. Every row before `next_offset` was
 scanned - shown or withheld by the gate - so continuing there neither repeats nor
-skips a row.
+skips a row that the mirror did not change underneath it.
+
+**Paging is best effort, not a snapshot.** An offset is a position in a live mirror,
+not a copy of it. The mirror is rewritten by sync passes while a caller pages
+through it, so a pass that inserts, deletes or renames rows between two pages moves
+the rows under the offset: a later page can repeat a row an earlier page already
+showed, or step over one that shifted into a position already read. `next_offset`
+is the number of rows scanned so far, which is why a deletion below it shifts the
+rest by one.
+
+What that means for a caller:
+
+* reading a large set page by page in a repository that is being synced gives an
+  answer that is *close to* the match set, not a consistent cut of it;
+* a count or an export that has to be exact should come from `cs_search` (live, one
+  answer from the server) rather than from paging the mirror;
+* to follow what moved while you were reading, poll `cs_changes` with the `last_seq`
+  from the previous answer, or re-read the set and compare;
+* a page is at most 200 rows, so a larger `limit` is clamped and the answer reports
+  the `limit` it used.
 
 ## `cs_get_node`
 

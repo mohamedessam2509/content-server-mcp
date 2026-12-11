@@ -219,6 +219,16 @@ reads them as "the end" advances a cursor past rows nobody saw:
 And a delta whose rows add up to fewer than the `total_count` the server reported
 for the window is recorded as incomplete, with the cursor left where it was.
 
+## Readers page a mirror that is being rewritten
+
+A sync pass writes the mirror while `cs_local_search` reads it, and SQLite gives the
+reader a consistent statement, not a consistent series of them. Offset paging across
+pages is therefore best effort: an insert, delete or rename between two pages shifts
+the rows under the offset, so a later page can repeat a row or skip one. That is a
+property of paging a live table, not a defect in one page's answer, and it is
+documented for callers in [docs/tools.md](tools.md) with what to do instead - take an
+exact cut from the live search, and follow movement with `cs_changes`.
+
 ## When a root keeps failing
 
 A failing root stalls the delta (the cursor does not advance, which is the safe
