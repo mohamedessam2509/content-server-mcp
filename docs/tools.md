@@ -189,6 +189,10 @@ An incomplete pass is still `ok: true` at the tool level: the pass ran, and what
 it could not do is in `pass.errors`. `sync_busy` is the one error, when another
 pass holds the lock.
 
+`cs_sync_now` reports `ok` as whether the pass completed: an incomplete pass is
+not a success, and `ok: true` next to `pass.complete: false` told an agent the sync
+worked when the mirror had just failed to advance its cursor.
+
 ## `cs_health`
 
 `deep` (bool) adds one extra upstream round trip.

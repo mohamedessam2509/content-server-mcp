@@ -82,13 +82,21 @@ def test_resource_contents_are_json(service: Any) -> None:
     first = contents[0]
     body = first.content if hasattr(first, "content") else first
     parsed = json.loads(body)
-    assert "status" in parsed
+    # The resource answers in the same envelope as the cs_health tool, ok included:
+    # a resource that dropped the flag made "resource degraded, tool ok" a real
+    # question.
+    tool = service.health_check()
+    assert set(parsed) == set(tool) == {"ok", "health"}
+    assert parsed["ok"] == tool["ok"]
+    assert parsed["health"]["status"] == tool["health"]["status"]
+    assert set(parsed["health"]) == set(tool["health"])
 
 
 def test_sync_and_changes_tools(service: Any) -> None:
     server = build_server(service)
     sync = call(server, "cs_sync_now", {"mode": "full", "max_seconds": 30})
     assert sync["pass"]["complete"] is True
+    assert sync["ok"] is True
     changes = call(server, "cs_changes", {"since_seq": 0, "limit": 3})
     assert changes["count"] == 3
 

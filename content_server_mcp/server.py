@@ -304,7 +304,10 @@ def build_server(service: ConnectorService) -> MCPServer:
         mime_type="application/json",
     )
     def health_resource() -> str:
-        return json.dumps(service.health_check()["health"], indent=2, sort_keys=True)
+        # The same envelope the cs_health tool returns: a resource that answered in a
+        # different shape made "the resource says degraded, the tool says ok" a real
+        # question, and the ok flag was the part the resource dropped.
+        return json.dumps(service.health_check(), indent=2, sort_keys=True)
 
     @server.resource(
         "cs://sync/state",

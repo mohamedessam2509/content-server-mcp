@@ -607,7 +607,10 @@ class ConnectorService:
         # decide any of that. The CLI's `sync` subcommand is the operator's route.
         self._cached_surface("cs_sync_now")
         stats = self.sync.run(mode=mode, deadline_seconds=max_seconds)
-        return {"ok": True, "pass": stats.to_dict(), "sync": self.sync.status()}
+        # An incomplete pass is not a success. ``ok: true`` next to
+        # ``complete: false`` told an agent the sync worked when the mirror had just
+        # failed to advance its cursor, so the flag now follows the pass.
+        return {"ok": stats.complete, "pass": stats.to_dict(), "sync": self.sync.status()}
 
     def local_search(self, query: str, *, limit: int = 25) -> dict[str, Any]:
         self._require_caller()
