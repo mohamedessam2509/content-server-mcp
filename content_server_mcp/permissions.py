@@ -74,7 +74,16 @@ class Decision:
 
 
 class PermissionMirror:
-    """Evaluates mirrored ACLs for one identity."""
+    """Evaluates mirrored ACLs for one identity.
+
+    ``identity_source`` says where the group membership came from. ``configured``
+    means the operator set it (``CSM_IDENTITY_GROUPS`` / ``CSM_IDENTITY_GROUP_IDS``)
+    and owns its freshness. ``upstream`` means it was read from
+    ``GET /api/v2/members/memberof`` at startup, which is a snapshot: a membership
+    removed after that read keeps its grant until the snapshot is refreshed, so an
+    ``upstream`` identity is only trusted for ``group_max_age_seconds`` and the
+    service refreshes it (and fails closed when it cannot) once that has passed.
+    """
 
     def __init__(
         self,
@@ -83,11 +92,18 @@ class PermissionMirror:
         *,
         acl_max_age_seconds: int = 3600,
         extra_public_rights: Sequence[str] = (SEE,),
+        identity_source: str = "configured",
+        group_max_age_seconds: int | None = None,
     ) -> None:
         self.settings = settings
         self.identity = identity
         self.acl_max_age_seconds = acl_max_age_seconds
         self.extra_public_rights = tuple(extra_public_rights)
+        self.identity_source = identity_source
+        self.group_max_age_seconds = (
+            acl_max_age_seconds if group_max_age_seconds is None else group_max_age_seconds
+        )
+        self._identity_resolved_at = datetime.now(timezone.utc)
         if settings.permission_mode == "mirror" and not identity.user:
             raise IdentityUnresolved(
                 "mirror mode needs a resolved identity; set CSM_IDENTITY_USER before starting"
@@ -118,6 +134,24 @@ class PermissionMirror:
             ids.add(self.identity.user_id)
         ids.update(self.identity.group_ids)
         return frozenset(ids)
+
+    # ---- identity freshness -------------------------------------------
+
+    def identity_age_seconds(self, *, now: datetime | None = None) -> float:
+        moment = now or datetime.now(timezone.utc)
+        return max(0.0, (moment - self._identity_resolved_at).total_seconds())
+
+    def identity_stale(self) -> bool:
+        """Whether the group snapshot is old enough to stop trusting on its own."""
+        if self.identity_source != "upstream":
+            return False
+        return self.identity_age_seconds() > self.group_max_age_seconds
+
+    def update_identity(self, identity: Identity) -> None:
+        """Adopt a freshly read identity snapshot."""
+        self.identity = identity
+        self.identity_source = "upstream"
+        self._identity_resolved_at = datetime.now(timezone.utc)
 
     # ---- evaluation ---------------------------------------------------
 
@@ -152,14 +186,30 @@ class PermissionMirror:
         *,
         require: str = SEE,
         acl_age_seconds: float | None = None,
+        freshness_required: bool = False,
     ) -> Decision:
-        """Decide whether this identity may exercise ``require`` on a node."""
+        """Decide whether this identity may exercise ``require`` on a node.
+
+        ``freshness_required`` turns an unknown ACL age into a deny. Callers that
+        guard real reads pass it: an ACL whose age cannot be computed is not a
+        fresh ACL, and treating "no timestamp" as "just synced" is how a revoked
+        grant outlives its revocation.
+        """
         if not self.enabled:
             return Decision(allowed=True, reason="passthrough mode: upstream enforces access")
         if not self.identity.user:
             raise IdentityUnresolved("mirror mode has no identity")
 
-        if acl_age_seconds is not None and acl_age_seconds > self.acl_max_age_seconds:
+        if acl_age_seconds is None:
+            if freshness_required:
+                return Decision(
+                    allowed=False,
+                    reason=(
+                        "the mirrored ACL's age is unknown, so its freshness cannot be "
+                        "established; failing closed"
+                    ),
+                )
+        elif acl_age_seconds > self.acl_max_age_seconds:
             return Decision(
                 allowed=False,
                 reason=(
@@ -201,9 +251,15 @@ class PermissionMirror:
         require: str = SEE,
         acl_age_seconds: float | None = None,
         node_id: int | None = None,
+        freshness_required: bool = False,
     ) -> None:
         """Raise :class:`PermissionDenied` unless the identity may proceed."""
-        decision = self.decide(entries, require=require, acl_age_seconds=acl_age_seconds)
+        decision = self.decide(
+            entries,
+            require=require,
+            acl_age_seconds=acl_age_seconds,
+            freshness_required=freshness_required,
+        )
         if not decision.allowed:
             raise PermissionDenied(
                 f"connector policy denied {require}: {decision.reason}", node_id=node_id

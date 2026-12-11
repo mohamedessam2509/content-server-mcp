@@ -116,12 +116,16 @@ jobs:
           docker run -d --name csm-simulator --network csm-ci --network-alias simulator \
             --entrypoint python content-server-mcp:ci \
             -m content_server_mcp.simulator --host 0.0.0.0 --port 8080
+          # --allow-shared is explicit: the connector has no per-caller binding, so
+          # it refuses a non-loopback HTTP bind unless the operator opts in. This
+          # probe publishes one port to the CI runner and is the only caller.
           docker run -d --name csm-connector --network csm-ci -p 8000:8000 \
             -e CSM_BASE_URL=http://simulator:8080/otcs/cs.exe \
             -e CSM_USERNAME=admin -e CSM_PASSWORD=sim-password \
             -e CSM_DB_PATH=/tmp/container-e2e.db \
             -e CSM_SYNC_ROOTS=2000 -e CSM_RENDITION_CACHE_DIR=/tmp/container-renditions \
-            content-server-mcp:ci serve --transport streamable-http --host 0.0.0.0 --stateless-http
+            content-server-mcp:ci serve --transport streamable-http --host 0.0.0.0 \
+            --stateless-http --allow-shared
           for _ in $(seq 1 100); do
             if curl --fail --silent http://127.0.0.1:8000/health; then exit 0; fi
             sleep 0.2

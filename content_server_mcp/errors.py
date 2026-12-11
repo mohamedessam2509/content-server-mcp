@@ -8,6 +8,7 @@ place where "the connector refused" is kept distinct from "the server said no":
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -103,12 +104,22 @@ class UpstreamForbidden(ConnectorError):
 
 
 class NotFound(ConnectorError):
-    def __init__(self, node_id: int | str) -> None:
+    """A node is gone, or something in the path said so.
+
+    ``authoritative`` is the difference between the two. Content Server answers
+    for itself with a JSON error body, so a 404 that carries one is the server
+    saying the node is gone. A 404 with an HTML body, an empty body or no body at
+    all is what a reverse proxy, a load balancer or a WAF in front of it returns
+    for a path it does not route - the node may still be there. Only an
+    authoritative 404 may be treated as a deletion.
+    """
+
+    def __init__(self, node_id: int | str, *, authoritative: bool = True) -> None:
         super().__init__(
             code="not_found",
             message=f"node {node_id} does not exist or is not visible to the acting identity",
             retryable=False,
-            details={"node_id": node_id},
+            details={"node_id": node_id, "authoritative": authoritative},
         )
 
 
@@ -157,6 +168,27 @@ class RenditionMissing(ConnectorError):
             ),
             retryable=False,
             details=details,
+        )
+
+
+class RedirectRefused(ConnectorError):
+    """A redirect pointed somewhere the connector's credential does not belong.
+
+    The credential is issued for one origin. Following a redirect to another
+    host, another port, or from HTTPS to plain HTTP would hand it to whoever
+    controls that destination, so the redirect is refused before the second
+    request is made.
+    """
+
+    def __init__(self, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(
+            code="redirect_refused",
+            message=message,
+            hint="Content Server answered with a redirect off the configured origin. "
+            "Point CSM_BASE_URL at the host that actually serves the API, or fix the "
+            "proxy rule that redirects it.",
+            retryable=False,
+            details=details or {},
         )
 
 
@@ -232,6 +264,24 @@ class ReadOnlyViolation(ConnectorError):
         )
 
 
+def _authoritative_404(body: str) -> bool:
+    """Whether a 404 body is Content Server's own answer rather than a proxy's.
+
+    Content Server returns a JSON error object; a proxy, a gateway or a WAF
+    returns HTML, an empty body, or something that is not JSON at all. The
+    distinction is what keeps "the node is deleted" apart from "this path is not
+    routed here right now", and only the first of those may write a tombstone.
+    """
+    text = (body or "").strip()
+    if not text:
+        return False
+    try:
+        payload = json.loads(text)
+    except (ValueError, UnicodeDecodeError):
+        return False
+    return isinstance(payload, dict) and bool(payload)
+
+
 def error_for_status(
     status: int,
     body: str,
@@ -247,7 +297,10 @@ def error_for_status(
     """
     trimmed = " ".join(body.split())[:400]
     if status == 404:
-        return NotFound(node_id if node_id is not None else (resource or "unknown"))
+        return NotFound(
+            node_id if node_id is not None else (resource or "unknown"),
+            authoritative=_authoritative_404(body),
+        )
     if status == 403:
         return UpstreamForbidden(f"Content Server returned 403: {trimmed}", node_id=node_id)
     if status == 401:

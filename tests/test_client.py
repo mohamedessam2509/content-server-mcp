@@ -620,28 +620,45 @@ def test_audit_date_filters_are_dates_not_timestamps() -> None:
     assert params["where_audit_date_end"] == "2026-01-31"
 
 
+class _RenditionFailureTransport(FakeTransport):
+    """Answers the rendition list normally and fails the content download."""
+
+    def __init__(
+        self,
+        error: ConnectorError,
+        listing: dict[str, Any] | None,
+        listing_error: ConnectorError | None = None,
+    ) -> None:
+        super().__init__([listing] if listing is not None else [])
+        self.error = error
+        self.listing_error = listing_error
+
+    def get(self, path: str, **kwargs: Any) -> Response:
+        if self.listing_error is not None:
+            raise self.listing_error
+        return super().get(path, **kwargs)
+
+    def get_stream(self, path: str, **kwargs: Any) -> Response:
+        raise self.error
+
+
 def test_a_500_on_rendition_content_is_a_missing_rendition(tmp_path: Any) -> None:
     """The product reports an absent rendition as a generic 500, not a 404.
 
     The distinction matters to an agent: "there is no such rendition, list them"
     and "the server is broken, check health" are different next steps, and only
-    the second is worth retrying.
+    the second is worth retrying. A 500 alone does not tell them apart, so the
+    rendition listing does: it is a valid listing for this version and it does not
+    carry a pdf, so absence is confirmed.
     """
-
-    class FailingTransport(FakeTransport):
-        def __init__(self, error: ConnectorError) -> None:
-            super().__init__([])
-            self.error = error
-
-        def get_stream(self, path: str, **kwargs: Any) -> Response:
-            raise self.error
-
+    listing = {"data": [{"rendition_type": "thumb", "mime_type": "image/png"}]}
     client, _ = make_client([])
-    client.transport = FailingTransport(  # type: ignore[assignment]
+    client.transport = _RenditionFailureTransport(  # type: ignore[assignment]
         UpstreamUnavailable(
             "Content Server returned 500: Unable to get node rendition",
             details={"status": 500},
-        )
+        ),
+        listing,
     )
     with pytest.raises(RenditionMissing) as excinfo:
         client.download_rendition(
@@ -656,6 +673,34 @@ def test_a_500_on_rendition_content_is_a_missing_rendition(tmp_path: Any) -> Non
         "status": 500,
         "upstream": "Content Server returned 500: Unable to get node rendition",
     }
+
+
+def test_a_500_that_the_rendition_list_contradicts_stays_an_outage(tmp_path: Any) -> None:
+    """The listing says the pdf is there, so the 500 is the server failing."""
+    listing = {"data": [{"rendition_type": "pdf", "mime_type": "application/pdf"}]}
+    client, _ = make_client([])
+    client.transport = _RenditionFailureTransport(  # type: ignore[assignment]
+        UpstreamUnavailable("Content Server returned 500", details={"status": 500}),
+        listing,
+    )
+    with pytest.raises(UpstreamUnavailable):
+        client.download_rendition(
+            3001, rendition_type="pdf", version_number=2, cache_dir=str(tmp_path)
+        )
+
+
+def test_a_500_with_an_unreadable_rendition_list_stays_an_outage(tmp_path: Any) -> None:
+    """ "I could not check" is not "it is missing"."""
+    client, _ = make_client([])
+    client.transport = _RenditionFailureTransport(  # type: ignore[assignment]
+        UpstreamUnavailable("Content Server returned 500", details={"status": 500}),
+        None,
+        listing_error=UpstreamUnavailable("the rendition list timed out"),
+    )
+    with pytest.raises(UpstreamUnavailable):
+        client.download_rendition(
+            3001, rendition_type="pdf", version_number=2, cache_dir=str(tmp_path)
+        )
 
 
 def test_a_503_on_rendition_content_stays_an_outage(tmp_path: Any) -> None:

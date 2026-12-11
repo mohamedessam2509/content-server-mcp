@@ -21,7 +21,7 @@ from .client import ContentServerClient
 from .config import Identity, Settings
 from .errors import ConnectorError, PermissionDenied, RenditionMissing
 from .health import HealthService
-from .models import Node, NodeVersion
+from .models import ChangeRecord, Node, NodeVersion
 from .permissions import SEE, SEE_CONTENTS, PermissionMirror, acl_age_seconds
 from .store import Store
 from .sync import SyncEngine
@@ -60,10 +60,17 @@ class ConnectorService:
         client = ContentServerClient(settings, transport)
         store = Store(settings.db_path)
         identity = settings.identity
+        identity_source = "configured"
         if settings.permission_mode == "mirror" and not identity.groups:
-            identity = _resolve_groups(client, identity)
+            resolved = _resolve_groups(client, identity)
+            if resolved is not identity:
+                identity = resolved
+                # Read once from the upstream session, so it is a snapshot with an
+                # age: a group removed after this read keeps its grant until the
+                # snapshot is refreshed.
+                identity_source = "upstream"
         effective = settings.with_overrides(identity=identity)
-        mirror = PermissionMirror(effective, identity)
+        mirror = PermissionMirror(effective, identity, identity_source=identity_source)
         sync = SyncEngine(effective, client, store, mirror=mirror)
         health = HealthService(effective, client, store, sync, mirror=mirror)
         return cls(effective, client, store, sync, health, mirror)
@@ -74,13 +81,41 @@ class ConnectorService:
     # ---- permission gate ----------------------------------------------
 
     def _acl_for(self, node_id: int) -> tuple[Sequence[Any], float | None]:
+        """The ACL to evaluate for a node, read now when the mirror's copy is old.
+
+        Three rules, and the third is the one that keeps a revoked grant from
+        outliving its revocation:
+
+        * a tombstoned node has no live ACL. The ACL it had before it was deleted
+          describes a document that no longer exists, so it authorizes nothing.
+        * a mirrored ACL is used only while it is inside the freshness bound and
+          its age is actually known. An ACL with no timestamp has no freshness to
+          report, and "unknown" is not "fresh".
+        * once the copy is stale or undated, the server is asked again. If that
+          read fails, the old copy is not used as a fallback: the call fails
+          closed, because a failed refresh cannot establish that access still
+          exists.
+        """
+        row = self.store.get_node(node_id, include_deleted=True)
+        if row is not None and row.deleted:
+            raise PermissionDenied(
+                f"node {node_id} is tombstoned in the mirror; the ACL it carried before "
+                "deletion does not authorize a read",
+                node_id=node_id,
+            )
         entries, synced_at = self.store.get_acl(node_id)
         age = acl_age_seconds(synced_at)
-        if entries:
+        if entries and age is not None and age <= self.mirror.acl_max_age_seconds:
             return entries, age
         try:
             fresh = self.client.get_permissions(node_id)
         except ConnectorError as exc:
+            if entries:
+                raise PermissionDenied(
+                    f"the mirrored ACL for node {node_id} is past its freshness bound and the "
+                    f"refresh failed ({exc.code}); failing closed rather than reusing an old grant",
+                    node_id=node_id,
+                ) from exc
             raise PermissionDenied(
                 f"no mirrored ACL for node {node_id} and the upstream read failed "
                 f"({exc.code}); failing closed",
@@ -89,6 +124,26 @@ class ConnectorService:
         self.store.set_acl(node_id, fresh)
         return fresh, 0.0
 
+    def _refresh_identity_if_stale(self) -> None:
+        """Re-read group membership when the snapshot is old, or fail closed.
+
+        Group membership read at startup is a snapshot, so a membership removed
+        afterwards keeps its grant for as long as the snapshot is trusted. Once
+        that is past ``group_max_age_seconds`` the identity is re-read; if the
+        re-read cannot establish it, the gate denies instead of continuing on the
+        old groups.
+        """
+        if not self.mirror.identity_stale():
+            return
+        current = self.mirror.identity
+        resolved = _resolve_groups(self.client, current)
+        if resolved is current:
+            raise PermissionDenied(
+                "the mirrored identity's group membership could not be refreshed after "
+                f"{int(self.mirror.identity_age_seconds())}s; failing closed",
+            )
+        self.mirror.update_identity(resolved)
+
     def _gate(self, node_id: int, *, require: str = SEE) -> None:
         """Refuse a call the mirrored identity may not make.
 
@@ -96,11 +151,23 @@ class ConnectorService:
         hands back bytes - a rendition list, a rendition download - passes
         ``see_contents`` instead, because Content Server defines See as seeing the
         item's name and See Contents as opening or downloading it.
+
+        Every tool that reaches a specific node goes through here, including
+        ``cs_permissions`` and the change feed: an ACL is itself information about
+        a node, and handing it out ungated is the same disclosure as handing out
+        the node.
         """
         if not self.mirror.enabled:
             return
+        self._refresh_identity_if_stale()
         entries, age = self._acl_for(node_id)
-        self.mirror.require(entries, require=require, acl_age_seconds=age, node_id=node_id)
+        self.mirror.require(
+            entries,
+            require=require,
+            acl_age_seconds=age,
+            node_id=node_id,
+            freshness_required=True,
+        )
 
     def _filter(self, nodes: Sequence[Node], *, require: str = SEE) -> tuple[Node, ...]:
         """Apply the mirror to a result set (mirror mode only)."""
@@ -221,8 +288,14 @@ class ConnectorService:
         """Effective rights for the acting identity, plus the raw mirrored ACL.
 
         A caller that cannot read permissions upstream gets the mirror's copy
-        instead of an error: that is the whole point of mirroring them.
+        instead of an error: that is the whole point of mirroring them. What the
+        mirror cannot do is hand the ACL of a node the caller may not see - the
+        entries name every member and every right on the node, so an ungated
+        permission read is a disclosure of the node's whole access list. The gate
+        runs first, and in passthrough mode it is a no-op because Content Server
+        has already decided.
         """
+        self._gate(node_id)
         entries, synced_at = self.store.get_acl(node_id)
         source = "mirror"
         if not entries:
@@ -288,6 +361,7 @@ class ConnectorService:
                     row.acl,
                     require=SEE,
                     acl_age_seconds=acl_age_seconds(row.acl_synced_at),
+                    freshness_required=True,
                 )
                 if not decision.allowed:
                     continue
@@ -301,13 +375,50 @@ class ConnectorService:
         }
 
     def changes(self, *, since_seq: int = 0, limit: int = 100) -> dict[str, Any]:
+        """The mirror's change log, scoped to what the acting identity may see.
+
+        Two things this feed must not do, both of which it used to:
+
+        * **Disclose the whole repository.** The log covers every node the mirror
+          holds. A caller that may not see a node must not learn that it was
+          added, updated or deleted, so each record is checked against the same
+          gate the rest of the tools use. For a deletion the check uses the ACL
+          the node carried while it was live: a removal notice is only for a node
+          the caller could have been shown in the first place.
+        * **Return the global high-water mark as the cursor.** ``last_seq`` used to
+          be ``max(seq)``, which is a different number from "the last sequence this
+          page actually read". A caller polling with it skips everything between
+          the end of the page and the newest write. It now reports the last
+          sequence scanned here, ``has_more`` for whether more remain, and keeps
+          the global mark in its own field.
+        """
         records = self.store.changes_since(since_seq, limit=limit)
+        visible = [record for record in records if self._change_visible(record)]
+        last_scanned = records[-1].seq if records else since_seq
+        global_last = self.store.last_seq()
         return {
             "ok": True,
-            "changes": [record.to_dict() for record in records],
-            "count": len(records),
-            "last_seq": self.store.last_seq(),
+            "changes": [record.to_dict() for record in visible],
+            "count": len(visible),
+            "filtered_out": len(records) - len(visible),
+            "last_seq": last_scanned,
+            "has_more": last_scanned < global_last,
+            "global_last_seq": global_last,
         }
+
+    def _change_visible(self, record: ChangeRecord) -> bool:
+        """Whether one change-log row may be shown to the acting identity."""
+        if not self.mirror.enabled:
+            return True
+        row = self.store.get_node(record.node_id, include_deleted=True)
+        if row is None:
+            return False
+        decision = self.mirror.decide(
+            row.acl,
+            require=SEE,
+            acl_age_seconds=acl_age_seconds(row.acl_synced_at),
+        )
+        return decision.allowed
 
     def audit(
         self,

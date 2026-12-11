@@ -36,7 +36,46 @@ def _emit(payload: Any) -> None:
     print(json.dumps(payload, indent=2, sort_keys=True, default=str))
 
 
+# Bind addresses that only this machine can reach. Anything else is a listener
+# other hosts can talk to, which this connector is not built to serve.
+LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost", ""}
+
+SHARED_HTTP_REFUSAL = (
+    "refusing to serve MCP over HTTP on {host}: this connector acts as one process "
+    "identity with no per-caller authentication or binding, so every caller would share "
+    "that identity, its Content Server credential and - in mirror mode - the same "
+    "mirrored principal. Bind 127.0.0.1 for a single local caller, or pass --allow-shared "
+    "if you have put authenticated isolation in front of it and accept that the "
+    "connector itself cannot tell callers apart."
+)
+
+
+def http_exposure_problem(transport: str, host: str, *, allow_shared: bool) -> str | None:
+    """Why this HTTP binding must be refused, or ``None`` when it may serve.
+
+    stdio is a private channel between one client and one process, which is the
+    trust model this connector is written for. HTTP is not: a listener that other
+    hosts can reach hands the same process identity to every caller, and there is
+    no caller-to-Content-Server binding anywhere in the request path. So HTTP is
+    allowed on loopback (one local caller, one operator) and refused elsewhere
+    unless the operator says they have isolated it themselves.
+    """
+    if transport == "stdio":
+        return None
+    if allow_shared:
+        return None
+    if host in LOOPBACK_HOSTS:
+        return None
+    return SHARED_HTTP_REFUSAL.format(host=host)
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
+    problem = http_exposure_problem(
+        args.transport, args.host, allow_shared=getattr(args, "allow_shared", False)
+    )
+    if problem is not None:
+        print(problem, file=sys.stderr)
+        return 2
     settings = _settings(args)
     _configure_logging(settings.log_level)
     from .server import build_server
@@ -44,12 +83,22 @@ def cmd_serve(args: argparse.Namespace) -> int:
     service = ConnectorService.from_settings(settings)
     server = build_server(service)
     transport = args.transport
-    logging.getLogger(__name__).info(
+    logger = logging.getLogger(__name__)
+    logger.info(
         "starting MCP server over %s against %s (permission mode: %s)",
         transport,
         settings.base_url,
         settings.permission_mode,
     )
+    if transport != "stdio":
+        logger.warning(
+            "MCP over HTTP: every session is served as the one configured identity "
+            "(%s). There is no per-caller authentication, so anything that can reach "
+            "%s:%s acts as that identity.",
+            settings.identity.user or settings.username or "the configured account",
+            args.host,
+            args.port,
+        )
     try:
         if transport == "streamable-http":
             server.run(
@@ -156,6 +205,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--stateless-http",
         action="store_true",
         help="disable HTTP session state for Streamable HTTP transport",
+    )
+    serve.add_argument(
+        "--allow-shared",
+        action="store_true",
+        help="serve HTTP on a non-loopback address. The connector has no per-caller "
+        "authentication: every caller becomes the one configured identity, so only pass "
+        "this behind isolation you trust.",
     )
     serve.set_defaults(func=cmd_serve)
 

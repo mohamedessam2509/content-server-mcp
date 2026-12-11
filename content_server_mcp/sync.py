@@ -183,44 +183,65 @@ class SyncEngine:
         from_date, to_date = _window_dates(since, pass_start)
         where = modify_date_clause(from_date, to_date, self.settings.sync_delta_where)
         stats.window = f"{from_date}..{to_date}"
-        page = 1
         touched_containers: set[int] = set()
         applied: set[int] = set()
         newest: str | None = None
-        while True:
-            if _expired(deadline, self._monotonic):
-                stats.complete = False
-                stats.errors.append("deadline reached before the delta finished")
-                return
-            result = self.client.search(
-                where=where,
-                page=page,
-                limit=self.settings.sync_page_size,
-            )
-            stats.pages += 1
-            if not result.nodes:
-                break
-            for node in result.nodes:
-                if node.id in applied:
-                    # The window deliberately overlaps the previous pass, and a
-                    # node can also shift between pages while the pass runs.
-                    # Applying it twice would double-count it and re-stamp it.
-                    continue
-                applied.add(node.id)
-                self._apply(node, stats)
-                if node.container:
-                    touched_containers.add(node.id)
-                if node.modified_at and (newest is None or node.modified_at > newest):
-                    newest = node.modified_at
-            if not result.has_more:
-                break
-            page += 1
-            if page > self.settings.sync_max_pages_per_pass:
-                stats.complete = False
-                stats.errors.append(
-                    f"page budget of {self.settings.sync_max_pages_per_pass} reached in the delta"
+        pages = 0
+        # One search per configured root, each scoped with ``OTLocation``. A date
+        # window alone returns everything the acting identity can see that moved,
+        # including nodes outside the mirrored subtree, which the mirror would
+        # then carry as live rows no configured root accounts for.
+        for root in self.settings.sync_roots:
+            page = 1
+            while True:
+                if _expired(deadline, self._monotonic):
+                    stats.complete = False
+                    stats.errors.append("deadline reached before the delta finished")
+                    return
+                result = self.client.search(
+                    where=where,
+                    parent_id=root,
+                    page=page,
+                    limit=self.settings.sync_page_size,
                 )
-                return
+                stats.pages += 1
+                pages += 1
+                if not result.nodes:
+                    if result.has_more:
+                        # An empty page that claims more pages is a truncated or
+                        # mangled answer. Ending the walk here would report a
+                        # successful sync that saw nothing.
+                        stats.complete = False
+                        stats.errors.append(
+                            f"delta page {page} of root {root} came back empty while the "
+                            "server reported more pages"
+                        )
+                        return
+                    break
+                for node in result.nodes:
+                    if node.id in applied:
+                        # The window deliberately overlaps the previous pass, and a
+                        # node can also shift between pages while the pass runs.
+                        # Applying it twice would double-count it and re-stamp it.
+                        continue
+                    applied.add(node.id)
+                    # A search hit is indexed data: it may be older than the node's
+                    # own state, so it may not clear a tombstone.
+                    self._apply(node, stats, revive=False)
+                    if node.container:
+                        touched_containers.add(node.id)
+                    if node.modified_at and (newest is None or node.modified_at > newest):
+                        newest = node.modified_at
+                if not result.has_more:
+                    break
+                page += 1
+                if pages > self.settings.sync_max_pages_per_pass:
+                    stats.complete = False
+                    stats.errors.append(
+                        f"page budget of {self.settings.sync_max_pages_per_pass} reached "
+                        "in the delta"
+                    )
+                    return
 
         # Targeted deletion check: a container whose modify date moved may have
         # lost children. Only containers that appear in the delta are re-listed.
@@ -316,6 +337,15 @@ class SyncEngine:
                     )
                 pages += 1
                 stats.pages += 1
+                if not result.nodes and result.has_more:
+                    return _WalkResult(
+                        seen=seen,
+                        complete=False,
+                        reason=(
+                            f"page {page} of container {current} came back empty while the "
+                            "server reported more pages"
+                        ),
+                    )
                 for node in result.nodes:
                     seen.add(node.id)
                     if apply:
@@ -348,15 +378,27 @@ class SyncEngine:
         document it can still open has been deleted - a wrong answer the agent has
         no way to check. So the node is read directly:
 
-        * a 404 is a deletion, and the only thing that writes a tombstone;
-        * a node that still reads back is re-applied, which records the move;
+        * an *authoritative* 404 is a deletion, and the only thing that writes a
+          tombstone - a 404 without a Content Server error body is what a proxy or
+          a gateway returns for a path it does not route, and the node may be fine;
+        * a node that still reads back is re-applied, which records the move -
+          unless it has left the configured roots, in which case it is removed
+          from the mirror as out of scope rather than kept as a live row;
         * a read that fails any other way (403, 5xx, timeout) leaves the mirror
           untouched and is counted as unverified, because "I could not check" is
           not "it is gone".
         """
         try:
             node = self.client.get_node(node_id)
-        except NotFound:
+        except NotFound as exc:
+            if not exc.details.get("authoritative", False):
+                stats.unverified += 1
+                logger.warning(
+                    "node %s answered 404 without a Content Server error body, which is what a "
+                    "proxy in front of the server returns; not treating it as a deletion",
+                    node_id,
+                )
+                return
             if self.store.mark_deleted(node_id, source="verify"):
                 stats.deleted += 1
                 logger.info("tombstoned node %s: the node itself answers 404", node_id)
@@ -370,13 +412,23 @@ class SyncEngine:
                 exc.message,
             )
             return
+        scope = self.store.in_scope(node.id, self.settings.sync_roots)
+        if scope is False:
+            if self.store.mark_deleted(node_id, source="out-of-scope"):
+                stats.out_of_scope += 1
+                logger.info(
+                    "node %s still exists but is outside every configured sync root; "
+                    "removed from the mirror as out of scope",
+                    node_id,
+                )
+            return
         self._apply(node, stats)
         stats.moved += 1
         logger.info("node %s still exists but is no longer under its mirrored parent", node_id)
 
     # ---- persistence --------------------------------------------------
 
-    def _apply(self, node: Node, stats: SyncStats) -> None:
+    def _apply(self, node: Node, stats: SyncStats, *, revive: bool = True) -> None:
         stats.scanned += 1
         acl = None
         if self.mirror is not None and self.mirror.enabled:
@@ -391,7 +443,7 @@ class SyncEngine:
                 # bound while the error is recorded.
                 stats.errors.append(f"acl for {node.id}: {exc.code}")
                 acl = None
-        outcome = self.store.upsert_node(node, source="sync", acl=acl)
+        outcome = self.store.upsert_node(node, source="sync", acl=acl, revive=revive)
         if outcome == "added":
             stats.added += 1
         elif outcome == "updated":

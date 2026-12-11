@@ -137,9 +137,14 @@ class HealthService:
         checks.append(self._mirror_check())
         checks.append(self._error_rate_check())
 
-        status = _overall(checks)
         if deep and upstream_status == OK:
             checks.append(self._deep_check())
+        # The overall status is computed last, after every check that will be in
+        # the report. Computing it before the deep check meant a deep read that
+        # failed could still leave the report saying "ok": the one check whose
+        # whole purpose is to catch a server that answers a probe and refuses real
+        # work was appended after the verdict had already been taken.
+        status = _overall(checks)
 
         report: dict[str, Any] = {
             "status": status,

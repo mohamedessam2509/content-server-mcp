@@ -58,6 +58,12 @@ rendition list reports. A missing rendition comes back as rendition_missing.
 
 Check cs_health before reporting "nothing found": a degraded or down connector
 cannot be trusted to answer that question.
+
+This server acts as one process identity. Every session it accepts is that same
+identity with the same Content Server credential, and in mirror mode the same
+mirrored principal - there is no per-caller authentication or binding. It is
+built for a single trusted caller (a private stdio session); do not expose it to
+several callers over a shared HTTP listener. See "Honest limits" in the README.
 """
 
 
@@ -162,8 +168,11 @@ def build_server(service: ConnectorService) -> MCPServer:
             "mime type, size and sha256. Requires see_contents, not see. Pass a "
             "`rendition_type` from cs_list_renditions; omit it to use the first type that "
             "list returns (reported as rendition_type_source). Subject to the configured "
-            "byte limit and mime allowlist. A version without that rendition comes back "
-            "as rendition_missing, not as a server error. Omit `version` for the latest."
+            "byte limit and mime allowlist (an exact match, and a download with no "
+            "Content-Type is refused). A version without that rendition comes back as "
+            "rendition_missing only when the rendition list confirms the type is absent; "
+            "an upstream 500 that the list contradicts stays an upstream error. Omit "
+            "`version` for the latest."
         ),
     )
     def cs_fetch_rendition(
@@ -239,9 +248,11 @@ def build_server(service: ConnectorService) -> MCPServer:
     @server.tool(
         name="cs_sync_now",
         description=(
-            "Run one sync pass now (mode incremental or full, bounded by max_seconds). "
-            "Incremental is cheap and does not delete; full walks the tree and propagates "
-            "deletions when the walk completes."
+            "Run one sync pass now: mode incremental or full. Incremental re-reads a "
+            "bounded modified-date window per configured root and re-checks the containers "
+            "it touched, so it can tombstone children that disappeared; full walks the "
+            "whole tree and propagates deletions when the walk completes. max_seconds is a "
+            "soft budget - the pass stops at the next page boundary - and 0 disables it."
         ),
     )
     def cs_sync_now(mode: str = "incremental", max_seconds: float = 60.0) -> dict[str, Any]:
@@ -251,7 +262,11 @@ def build_server(service: ConnectorService) -> MCPServer:
         name="cs_changes",
         description=(
             "Mirror change log since a sequence number: added, updated and deleted nodes. "
-            "Poll with the last_seq from the previous answer."
+            "Poll with `last_seq` from the previous answer: it is the last sequence this "
+            "page scanned, not the newest sequence in the log. `has_more` says whether "
+            "more remain, and `global_last_seq` reports the newest sequence separately. "
+            "In mirror mode rows the acting identity may not see are left out and counted "
+            "as filtered_out."
         ),
     )
     def cs_changes(since_seq: int = 0, limit: int = 100) -> dict[str, Any]:

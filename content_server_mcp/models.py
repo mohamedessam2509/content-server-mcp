@@ -271,6 +271,7 @@ class SyncStats:
     deleted: int = 0
     moved: int = 0
     unverified: int = 0
+    out_of_scope: int = 0
     pages: int = 0
     errors: list[str] = field(default_factory=list)
     complete: bool = True
@@ -289,6 +290,7 @@ class SyncStats:
                 "deleted": self.deleted,
                 "moved": self.moved,
                 "unverified": self.unverified,
+                "out_of_scope": self.out_of_scope,
                 "pages": self.pages,
                 "errors": self.errors,
                 "complete": self.complete,

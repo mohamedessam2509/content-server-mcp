@@ -167,6 +167,7 @@ class OtdsTicketAuth:
         payload = self._transport_json(
             f"{otds_url}{self._endpoints.otds_credentials}",
             {"user_name": self._settings.username, "password": self._settings.password},
+            origin=otds_url,
         )
         ticket = payload.get("ticket")
         if not ticket:
@@ -176,7 +177,7 @@ class OtdsTicketAuth:
             value=str(ticket), expires_at=time.monotonic() + max(ttl - EXPIRY_MARGIN_SECONDS, 30)
         )
 
-    def _transport_json(self, url: str, body: dict[str, Any]) -> dict[str, Any]:
+    def _transport_json(self, url: str, body: dict[str, Any], *, origin: str) -> dict[str, Any]:
         """POST JSON to an absolute OTDS URL through the shared transport."""
         import json
         import urllib.error
@@ -191,9 +192,9 @@ class OtdsTicketAuth:
 
         request = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(
-                request, timeout=self._settings.timeout_seconds
-            ) as response:
+            # Through the transport, so a redirect that would carry the
+            # credential off the OTDS origin is refused instead of followed.
+            with self._transport.open_absolute(request, allowed_origin=origin) as response:
                 return dict(json.loads(response.read().decode()))
         except urllib.error.HTTPError as exc:
             raise UpstreamAuthFailed(f"OTDS rejected the credentials ({exc.code})") from exc
@@ -274,9 +275,7 @@ class BearerAuth:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(
-                request, timeout=self._settings.timeout_seconds
-            ) as response:
+            with self._transport.open_absolute(request, allowed_origin=otds_url) as response:
                 payload = json.loads(response.read().decode())
         except urllib.error.HTTPError as exc:
             raise UpstreamAuthFailed(f"OTDS token request failed ({exc.code})") from exc

@@ -174,14 +174,24 @@ class Store:
         source: str,
         acl: Sequence[PermissionEntry] | None = None,
         acl_synced_at: str | None = None,
+        revive: bool = True,
     ) -> str:
-        """Insert or update a node. Returns ``added``, ``updated`` or ``unchanged``."""
+        """Insert or update a node. Returns ``added``, ``updated`` or ``unchanged``.
+
+        ``revive=False`` refuses to clear a tombstone. A node that is already
+        mirrored as deleted is only brought back by a live read or a live listing,
+        never by an indexed search hit: the search index lags the node, so a hit
+        can describe a document that was deleted after it was indexed, and
+        reviving on it would resurrect a row the mirror already knows is gone.
+        """
         now = utc_now()
         existing = self._conn.execute(
             "SELECT name, parent_id, mime_type, size, modified_at, owner, description, "
             "container, deleted, acl_json FROM nodes WHERE id=?",
             (node.id,),
         ).fetchone()
+        if existing is not None and existing["deleted"] and not revive:
+            return "unchanged"
         acl_json = json.dumps([entry.to_dict() for entry in acl]) if acl is not None else None
         if existing is None:
             with self.transaction() as conn:
@@ -306,6 +316,38 @@ class Store:
     def live_node_ids(self) -> tuple[int, ...]:
         rows = self._conn.execute("SELECT id FROM nodes WHERE deleted=0").fetchall()
         return tuple(row["id"] for row in rows)
+
+    def in_scope(self, node_id: int, roots: Sequence[int]) -> bool | None:
+        """Whether a node sits under one of the configured sync roots.
+
+        The answer comes from the mirrored parent chain, so it is only as good as
+        the mirror:
+
+        * ``True``  - the chain reaches a root, so the node is in scope;
+        * ``False`` - the chain reaches a node with no parent that is not a root,
+          so the node has moved out of the configured subtree;
+        * ``None``  - the chain leaves the mirror, so membership cannot be decided
+          and the caller must not act as if it knew.
+        """
+        wanted = set(roots)
+        current: int | None = node_id
+        seen: set[int] = set()
+        while current is not None:
+            if current in wanted:
+                return True
+            if current in seen or len(seen) > 1000:
+                return None
+            seen.add(current)
+            row = self._conn.execute(
+                "SELECT parent_id FROM nodes WHERE id=?", (current,)
+            ).fetchone()
+            if row is None:
+                return None
+            parent = row["parent_id"]
+            if parent is None:
+                return False
+            current = int(parent)
+        return False
 
     def counts(self) -> dict[str, int]:
         row = self._conn.execute(

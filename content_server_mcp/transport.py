@@ -32,6 +32,7 @@ from .config import Settings
 from .errors import (
     ConnectorError,
     RateLimited,
+    RedirectRefused,
     UpstreamTimeout,
     UpstreamUnavailable,
     error_for_status,
@@ -40,6 +41,89 @@ from .errors import (
 logger = logging.getLogger(__name__)
 
 Sleeper = Callable[[float], None]
+
+# scheme, host, port. The one origin this transport will ever send a credential to.
+Origin = tuple[str, str, int]
+
+
+def origin_of(url: str) -> Origin:
+    """The ``(scheme, host, port)`` a URL points at, with the default port filled in."""
+    parts = urllib.parse.urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
+
+
+def check_redirect(origin: Origin, new_url: str) -> None:
+    """Refuse a redirect that would carry the credential off its origin.
+
+    Two cases matter and both are refused:
+
+    * a different host or port - the credential belongs to one server, and a
+      redirect to another one is how a credential leaves;
+    * a different scheme - an HTTPS-to-HTTP redirect would replay the credential
+      in clear text over the wire, which is worse than sending it to a stranger.
+    """
+    target = origin_of(new_url)
+    if target == origin:
+        return
+    scheme, host, port = origin
+    target_scheme, target_host, target_port = target
+    if target_scheme != scheme:
+        raise RedirectRefused(
+            f"refusing a redirect from {scheme}://{host}:{port} to "
+            f"{target_scheme}://{target_host}:{target_port}",
+            details={"from": f"{scheme}://{host}:{port}", "to": new_url},
+        )
+    raise RedirectRefused(
+        f"refusing a redirect from {scheme}://{host}:{port} to a different host "
+        f"({target_host}:{target_port})",
+        details={"from": f"{scheme}://{host}:{port}", "to": new_url},
+    )
+
+
+class OriginBoundRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """urllib's redirect handler, with the destination origin pinned."""
+
+    def __init__(self, origin: Origin) -> None:
+        super().__init__()
+        self.origin = origin
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        check_redirect(self.origin, newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def build_opener(
+    origin: Origin | None, context: ssl.SSLContext | None = None
+) -> urllib.request.OpenerDirector:
+    """An opener that follows redirects only inside ``origin``.
+
+    ``urllib``'s default opener follows a redirect anywhere and re-sends the
+    headers it was given, which for this connector includes a ticket or a bearer
+    token. Passing ``None`` for the origin keeps that default for callers that
+    have no credential to protect.
+    """
+    handlers: list[Any] = []
+    if origin is not None:
+        handlers.append(OriginBoundRedirectHandler(origin))
+    handlers.append(urllib.request.HTTPSHandler(context=context))
+    handlers.append(urllib.request.HTTPHandler())
+    return urllib.request.build_opener(*handlers)
 
 
 class AuthProvider(Protocol):
@@ -139,6 +223,8 @@ class Transport:
         self._sleep = sleeper
         self._rng = rng or random.Random()
         self._ssl_context = self._build_ssl_context()
+        self.origin = origin_of(settings.base_url)
+        self._opener = build_opener(self.origin, self._ssl_context)
 
     # ---- setup --------------------------------------------------------
 
@@ -294,6 +380,16 @@ class Transport:
 
     # ---- internals ----------------------------------------------------
 
+    def open_absolute(self, request: urllib.request.Request, *, allowed_origin: str) -> Any:
+        """Open an absolute URL (OTDS lives on its own origin) with redirects pinned.
+
+        OTDS is a different server from Content Server, so it gets its own origin
+        rather than the transport's: a credential is still only ever sent to the
+        host it was configured for, and a redirect anywhere else is refused.
+        """
+        opener = build_opener(origin_of(allowed_origin), self._ssl_context)
+        return opener.open(request, timeout=self.settings.timeout_seconds)
+
     def _url(self, path: str, params: list[tuple[str, str]] | None) -> str:
         url = f"{self.settings.base_url}{path}"
         if params:
@@ -313,9 +409,7 @@ class Transport:
         request = urllib.request.Request(url, data=body, headers=headers, method=method)
         started = time.monotonic()
         try:
-            raw = urllib.request.urlopen(
-                request, timeout=self.settings.timeout_seconds, context=self._ssl_context
-            )
+            raw = self._opener.open(request, timeout=self.settings.timeout_seconds)
         except urllib.error.HTTPError:
             raise
 

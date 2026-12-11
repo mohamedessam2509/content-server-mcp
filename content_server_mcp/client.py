@@ -571,7 +571,7 @@ class ContentServerClient:
         payload = response.json()
         require_results_envelope(payload, "GET /api/v2/nodes/{id}/nodes")
         nodes = tuple(node_from(item) for item in node_items(payload))
-        return _page(payload, nodes, page=page, limit=limit)
+        return _page(payload, nodes, page=page, limit=limit, call="GET /api/v2/nodes/{id}/nodes")
 
     def search(
         self,
@@ -612,7 +612,7 @@ class ContentServerClient:
         payload = response.json()
         require_results_envelope(payload, "POST /api/v2/search")
         nodes = tuple(node_from(item) for item in node_items(payload))
-        return _page(payload, nodes, page=page, limit=limit)
+        return _page(payload, nodes, page=page, limit=limit, call="POST /api/v2/search")
 
     # ---- versions and renditions --------------------------------------
 
@@ -727,11 +727,15 @@ class ContentServerClient:
         file extension and MIME type, and publishes no factory-default list, so
         this method never assumes one exists.
 
-        A 500 on this path is read as "no such rendition". The published 26.4
+        A 500 on this path is *usually* "no such rendition": the published 26.4
         operation documents a generic 500 ("Unable to get node rendition") and no
-        404 for a rendition that is not there, and a 500 carries no rendition
-        bytes, so the two cases are told apart by status: 500 -> missing
-        rendition, 502/503/504 -> still an outage and still retryable.
+        404 for a rendition that is not there. It is also what a genuine internal
+        failure looks like, so the status alone decides nothing. The rendition
+        list is the independent check: a valid listing for this version that does
+        not carry the requested type confirms absence, and only then is the
+        answer ``rendition_missing``. If the listing cannot be read, or it does
+        carry the type, the original upstream error stands - an outage reported
+        as "this document has no PDF" is a wrong answer an agent cannot check.
         """
         target_dir = Path(cache_dir or self.settings.rendition_cache_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -746,6 +750,8 @@ class ContentServerClient:
             status = _as_int(exc.details.get("status")) if exc.details else None
             if status != 500:
                 raise
+            if not self._rendition_confirmed_absent(node_id, version_number, rendition_type):
+                raise
             raise RenditionMissing(
                 node_id,
                 version_number=version_number,
@@ -754,12 +760,23 @@ class ContentServerClient:
                 upstream=exc.message,
             ) from exc
         mime_type = response.headers.get("content-type", "").split(";")[0].strip() or None
-        allowed = self.settings.rendition_mime_allowlist
-        if mime_type and allowed and not any(mime_type.startswith(prefix) for prefix in allowed):
-            raise CapabilityUnsupported(
-                "rendition",
-                f"rendition type {mime_type} is not in the configured allowlist",
-            )
+        allowed = tuple(item.strip().lower() for item in self.settings.rendition_mime_allowlist)
+        if allowed:
+            # An allowlist that passes a missing Content-Type is not an allowlist:
+            # the whole point is to decide what may land on disk, and "the server
+            # did not say" is not one of the permitted answers. Matching is exact
+            # so ``text/html-fake`` cannot ride in on a ``text/`` prefix.
+            if not mime_type:
+                raise CapabilityUnsupported(
+                    "rendition",
+                    "the rendition download carried no Content-Type, so the configured "
+                    "allowlist cannot be applied",
+                )
+            if mime_type.lower() not in allowed:
+                raise CapabilityUnsupported(
+                    "rendition",
+                    f"rendition type {mime_type} is not in the configured allowlist",
+                )
         suffix = _suffix_for(mime_type, rendition_type)
         safe_kind = re.sub(r"[^A-Za-z0-9_.-]", "_", rendition_type)[:40]
         destination = target_dir / f"node-{node_id}-v{version_number}-{safe_kind}{suffix}"
@@ -774,6 +791,20 @@ class ContentServerClient:
             bytes_written=len(response.body),
             sha256=digest,
         )
+
+    def _rendition_confirmed_absent(
+        self, node_id: int, version_number: int, rendition_type: str
+    ) -> bool:
+        """Whether a valid rendition listing says this version has no such type.
+
+        Returns False when the listing cannot be read: an unreadable answer is not
+        evidence of absence, so the caller keeps the original upstream error.
+        """
+        try:
+            renditions = self.list_renditions(node_id, version_number)
+        except ConnectorError:
+            return False
+        return not any(rendition.rendition_type == rendition_type for rendition in renditions)
 
     # ---- permissions and audit ----------------------------------------
 
@@ -897,17 +928,45 @@ class ContentServerClient:
         return {"probe_node_id": node_id, "probe_node_name": node.name, "reachable": True}
 
 
-def _page(payload: Any, nodes: tuple[Node, ...], *, page: int, limit: int) -> SearchPage:
+def _page(
+    payload: Any, nodes: tuple[Node, ...], *, page: int, limit: int, call: str = "list"
+) -> SearchPage:
     """Wrap one page of results with the totals the server reported.
 
     26.4 reports paging in ``collection.paging`` (``total_count``,
     ``page_total``). When it is absent - a proxy that strips it, or an older
     release - ``total`` stays ``None`` and ``has_more`` falls back to "the page
     came back full", which is a guess the caller can see for what it is.
+
+    A page that contradicts its own paging block is a protocol error, not an
+    empty page. That distinction is load-bearing for sync: "this page is empty"
+    ends a walk and can move a cursor forward, while a body that says "there are
+    5 results" and carries none is a truncated or mangled answer - the one thing
+    a sync must never read as "nothing changed".
     """
     info = paging_info(payload)
     total = info.get("total_count")
     page_total = info.get("page_total")
+    if not nodes:
+        # An empty page is a real answer for an empty container or a search with
+        # no hits. It is a contradiction when the same body says there are rows
+        # on this page, which is what a truncated or mangled answer looks like.
+        within_pages = page_total is None or page <= page_total
+        if total is not None and total > 0 and within_pages:
+            raise ProtocolError(
+                f"{call} answered page {page} with no rows while reporting total_count={total}",
+                details={
+                    "call": call,
+                    "page": page,
+                    "page_total": page_total,
+                    "total_count": total,
+                },
+            )
+        if total is None and page_total is not None and page_total >= page and page_total > 1:
+            raise ProtocolError(
+                f"{call} answered page {page} of {page_total} with no rows",
+                details={"call": call, "page": page, "page_total": page_total},
+            )
     has_more = False
     next_page = None
     if page_total is not None:
