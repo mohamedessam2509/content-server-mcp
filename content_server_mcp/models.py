@@ -298,6 +298,7 @@ class SyncStats:
     errors: list[str] = field(default_factory=list)
     complete: bool = True
     cursor: str | None = None
+    cursor_to: str | None = None
     window: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -317,6 +318,7 @@ class SyncStats:
                 "errors": self.errors,
                 "complete": self.complete,
                 "cursor": self.cursor,
+                "cursor_to": self.cursor_to,
                 "window": self.window,
             }
         )

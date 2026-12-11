@@ -354,6 +354,11 @@ class SyncEngine:
         from_date, to_date = _window_dates(since, pass_start)
         where = modify_date_clause(from_date, to_date, self.settings.sync_delta_where)
         stats.window = f"{from_date}..{to_date}"
+        # The window's upper bound is where the cursor belongs once this pass
+        # completes. On a resumed pass that is the *original* window's end, not this
+        # run's start time: advancing to the run's start would step over everything
+        # between the two, and nothing searched that interval.
+        stats.cursor_to = pass_start
         touched_containers: set[int] = set(pending_containers)
         applied: set[int] = set()
         newest: str | None = None
@@ -815,9 +820,12 @@ class SyncEngine:
             self.store.finish_pass(pass_id, payload)
         if stats.complete:
             self._clear_continuation()
-            # The cursor is the pass start time, so anything modified while the
-            # pass ran is re-read next time rather than skipped.
-            self.store.set_state(STATE_CURSOR, started_at)
+            # The cursor is the upper bound of the window this pass actually read, not
+            # the moment the run began. A resumed delta re-reads an older window, and
+            # advancing to the new run's start skipped the interval between the two -
+            # changes nothing ever searched, worst across a day boundary where the
+            # window and the run are not even on the same date.
+            self.store.set_state(STATE_CURSOR, stats.cursor_to or started_at)
             if stats.mode == "full":
                 # A completed walk read every root, so every per-root failure it
                 # disproved is cleared - that is what makes the reconciliation a
