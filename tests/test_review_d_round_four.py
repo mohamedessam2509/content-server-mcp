@@ -123,3 +123,41 @@ def test_a_continuation_only_claims_roots_and_checks_that_finished(
         assert service.sync.continuation() is None
     finally:
         service.close()
+
+
+# --- N08: permission_unknown reports the condition, not the objects ------------
+
+
+def test_permission_unknown_names_nothing_it_could_not_authorize(
+    mirrored_service: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The ids of unestablished rows are exactly what the fail-closed answer protects."""
+    import logging
+
+    from content_server_mcp.errors import PermissionUnknown, UpstreamUnavailable
+
+    alice = mirrored_service("alice", groups="Legal", CSM_ACL_REFRESH_COOLDOWN_SECONDS="60")
+    alice.sync.run(mode="full")
+    entries, _ = alice.store.get_acl(3003)
+    alice.store.set_acl(3003, entries, synced_at="2020-01-01T00:00:00+00:00")
+
+    def broken(node_id: int, **kwargs: Any) -> Any:
+        raise UpstreamUnavailable("permission read failed")
+
+    alice.client.get_permissions = broken  # type: ignore[method-assign]
+
+    with caplog.at_level(logging.WARNING), pytest.raises(PermissionUnknown) as excinfo:
+        alice.search(query="northwind")
+    error = excinfo.value
+    assert "cannot be presented as a complete list" in error.message
+    assert not any(character.isdigit() for character in error.message), error.message
+    assert "node_id" not in error.details
+    # The operator still gets the ids and the count, in the log rather than the answer.
+    assert "3003" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING), pytest.raises(PermissionUnknown) as local:
+        alice.local_search("northwind")
+    assert "cannot be presented as a complete answer" in local.value.message
+    assert not any(character.isdigit() for character in local.value.message)
+    assert "3003" in caplog.text

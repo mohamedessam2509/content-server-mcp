@@ -452,12 +452,21 @@ class ConnectorService:
             else:
                 logger.debug("filtered node %s: %s", node.id, decision.reason)
         if undetermined:
-            sample = ", ".join(str(node_id) for node_id in undetermined[:5])
+            # What the caller gets is the condition, not the objects: the ids of rows
+            # whose visibility was never established are exactly the nodes this
+            # identity has no proven right to know exist, so naming them (or counting
+            # them) is the disclosure the fail-closed answer was protecting. The
+            # detail goes to the operator's log.
+            logger.warning(
+                "%d of %d result rows could not be authorized (node ids: %s); failing the "
+                "page closed",
+                len(undetermined),
+                len(nodes),
+                ", ".join(str(node_id) for node_id in undetermined[:20]),
+            )
             raise PermissionUnknown(
-                f"{len(undetermined)} of {len(nodes)} result rows could not be authorized "
-                f"(node {sample}{'...' if len(undetermined) > 5 else ''}), so this page cannot "
-                "be presented as a complete list",
-                node_id=undetermined[0],
+                "some result rows could not be authorized, so this page cannot be "
+                "presented as a complete list"
             )
         return tuple(kept)
 
@@ -826,7 +835,7 @@ class ConnectorService:
 
         visible: list[dict[str, Any]] = []
         scanned = 0
-        undetermined = 0
+        undetermined: list[int] = []
         exhausted = False
         chunk = max(1, min(limit, LOCAL_SEARCH_CHUNK))
         offset = 0
@@ -845,7 +854,7 @@ class ConnectorService:
                     freshness_required=True,
                 )
                 if not decision.known:
-                    undetermined += 1
+                    undetermined.append(row.node.id)
                     continue
                 if decision.allowed:
                     visible.append(row.node.to_dict())
@@ -854,9 +863,19 @@ class ConnectorService:
             if scanned >= LOCAL_SEARCH_SCAN_LIMIT:
                 break
         if undetermined:
+            # The condition, not the objects: how many rows could not be authorized and
+            # which ones they are is what the fail-closed answer exists to withhold. The
+            # ids go to the operator's log, where the mirror's own rows can be named.
+            logger.warning(
+                "%d of %d mirrored rows could not be authorized from their ACL (node ids: "
+                "%s); failing the search closed",
+                len(undetermined),
+                scanned,
+                ", ".join(str(node_id) for node_id in undetermined[:20]),
+            )
             raise PermissionUnknown(
-                f"{undetermined} of {scanned} mirrored rows could not be authorized from "
-                "their ACL, so this search cannot be presented as a complete answer",
+                "some mirrored rows could not be authorized from their ACL, so this search "
+                "cannot be presented as a complete answer"
             )
         return {
             "ok": True,
