@@ -1,0 +1,72 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "content-server-mcp"
+version = "0.1.0"
+description = "Read-only MCP connector for OpenText Content Server: permission-aware search, metadata, versions, renditions, incremental sync and a connector health endpoint."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Mohamed Essam" }]
+keywords = ["mcp", "opentext", "content-server", "ecm", "model-context-protocol", "rag"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Office/Business",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+  "Environment :: Console",
+]
+dependencies = ["mcp>=2.3,<3"]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "pytest-cov>=5.0",
+  "ruff>=0.6",
+  "mypy>=1.10",
+]
+
+[project.scripts]
+content-server-mcp = "content_server_mcp.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/mohamedessam2509/content-server-mcp"
+
+[tool.hatch.build.targets.wheel]
+packages = ["content_server_mcp"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "C4", "RET", "ARG", "PTH", "T20", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["ARG"]
+"content_server_mcp/cli.py" = ["T201"]
+"content_server_mcp/simulator/*" = ["T201", "ARG002"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_unused_ignores = true
+disallow_untyped_defs = true
+no_implicit_optional = true
+files = ["content_server_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+  "sim: tests that talk to the built-in Content Server simulator",
+  "slow: tests that start a subprocess or take more than a second",
+]

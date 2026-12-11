@@ -1,0 +1,438 @@
+"""Configuration for the connector.
+
+Everything is read from the environment with a ``CSM_`` prefix, so the same
+process can run under an MCP client's config block without a config file. A
+``.toml`` file is supported for the CLI paths (``--config``), but the file only
+ever *adds* to the environment; environment wins, because that is what a
+container orchestrator and an MCP client both set.
+
+Nothing in this module logs a secret. ``Settings.redacted()`` is the only
+representation that is allowed near a log line or a tool result.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlsplit
+
+from .errors import ConfigError
+
+AuthMode = Literal["ticket", "basic", "bearer", "otds_ticket"]
+PermissionMode = Literal["passthrough", "mirror"]
+SyncStrategy = Literal["search", "full"]
+
+ENV_PREFIX = "CSM_"
+
+DEFAULT_USER_AGENT = "content-server-mcp/0.1.0"
+
+
+def _bool(raw: str, *, field_name: str) -> bool:
+    value = raw.strip().lower()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigError(f"{field_name} must be a boolean, got {raw!r}")
+
+
+def _int(
+    raw: str, *, field_name: str, minimum: int | None = None, maximum: int | None = None
+) -> int:
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ConfigError(f"{field_name} must be an integer, got {raw!r}") from exc
+    if minimum is not None and value < minimum:
+        raise ConfigError(f"{field_name} must be >= {minimum}, got {value}")
+    if maximum is not None and value > maximum:
+        raise ConfigError(f"{field_name} must be <= {maximum}, got {value}")
+    return value
+
+
+def _float(raw: str, *, field_name: str, minimum: float | None = None) -> float:
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise ConfigError(f"{field_name} must be a number, got {raw!r}") from exc
+    if minimum is not None and value < minimum:
+        raise ConfigError(f"{field_name} must be >= {minimum}, got {value}")
+    return value
+
+
+def _csv(raw: str) -> tuple[str, ...]:
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
+def normalize_base_url(raw: str) -> str:
+    """Validate a Content Server base URL and strip trailing slashes.
+
+    The base URL is the part *before* ``/api``: for the usual deployment that is
+    ``https://host/otcs/cs.exe`` or ``https://host/otcs/llisapi.dll``. Getting
+    this wrong is the single most common setup mistake, so the error says it.
+    """
+    candidate = raw.strip().rstrip("/")
+    if not candidate:
+        raise ConfigError("CSM_BASE_URL is empty")
+    parts = urlsplit(candidate)
+    if parts.scheme not in {"http", "https"}:
+        raise ConfigError(
+            f"CSM_BASE_URL must start with http:// or https://, got {raw!r}",
+            hint="Example: https://cs.example.com/otcs/cs.exe",
+        )
+    if not parts.netloc:
+        raise ConfigError(f"CSM_BASE_URL has no host: {raw!r}")
+    if parts.path.rstrip("/").endswith("/api"):
+        raise ConfigError(
+            "CSM_BASE_URL must not include the /api suffix",
+            hint="Use https://cs.example.com/otcs/cs.exe, not .../cs.exe/api.",
+        )
+    return candidate
+
+
+@dataclass(frozen=True)
+class Identity:
+    """Whose permissions the connector acts with.
+
+    ``user`` is required for mirror mode: the connector refuses to evaluate an
+    ACL for an unknown identity. ``groups`` are the Content Server group names
+    the identity belongs to; when empty and mirror mode is on, the connector
+    resolves them upstream once at startup.
+    """
+
+    user: str | None = None
+    groups: tuple[str, ...] = ()
+    display_name: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "user": self.user,
+            "groups": list(self.groups),
+            "display_name": self.display_name,
+        }
+
+
+@dataclass(frozen=True)
+class Settings:
+    base_url: str
+    auth_mode: AuthMode = "ticket"
+    permission_mode: PermissionMode = "passthrough"
+    identity: Identity = field(default_factory=Identity)
+
+    username: str | None = None
+    password: str | None = None
+    bearer_token: str | None = None
+    otds_url: str | None = None
+    otds_client_id: str | None = None
+    otds_client_secret: str | None = None
+    ticket_header: str = "OTCSTicket"
+
+    verify_tls: bool = True
+    ca_bundle: str | None = None
+    timeout_seconds: float = 30.0
+    max_retries: int = 4
+    backoff_base_seconds: float = 0.5
+    backoff_max_seconds: float = 20.0
+    user_agent: str = DEFAULT_USER_AGENT
+
+    db_path: str = "content-server-mcp.db"
+    sync_strategy: SyncStrategy = "search"
+    sync_roots: tuple[int, ...] = (2000,)
+    sync_page_size: int = 100
+    sync_max_pages_per_pass: int = 500
+    sync_interval_seconds: int = 900
+    sync_lag_warn_seconds: int = 1800
+    sync_lag_fail_seconds: int = 21600
+    full_resync_interval_seconds: int = 86400
+
+    rendition_cache_dir: str = ""
+    rendition_max_bytes: int = 32 * 1024 * 1024
+    rendition_mime_allowlist: tuple[str, ...] = (
+        "application/pdf",
+        "image/png",
+        "image/jpeg",
+        "text/plain",
+        "text/html",
+    )
+    max_search_limit: int = 100
+
+    log_level: str = "INFO"
+
+    # ---- construction -------------------------------------------------
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
+        source: Mapping[str, str] = os.environ if env is None else env
+
+        def get(name: str, default: str | None = None) -> str | None:
+            return source.get(ENV_PREFIX + name, default)
+
+        base_url = get("BASE_URL")
+        if not base_url:
+            raise ConfigError(
+                "CSM_BASE_URL is required",
+                hint="Set it to the Content Server URL before /api, e.g. "
+                "https://cs.example.com/otcs/cs.exe",
+            )
+
+        auth_mode = (get("AUTH_MODE", "ticket") or "ticket").strip().lower()
+        if auth_mode not in {"ticket", "basic", "bearer", "otds_ticket"}:
+            raise ConfigError(
+                f"CSM_AUTH_MODE must be one of ticket, basic, bearer, otds_ticket, got {auth_mode!r}"
+            )
+
+        permission_mode = (get("PERMISSION_MODE", "passthrough") or "passthrough").strip().lower()
+        if permission_mode not in {"passthrough", "mirror"}:
+            raise ConfigError(
+                f"CSM_PERMISSION_MODE must be passthrough or mirror, got {permission_mode!r}"
+            )
+
+        strategy = (get("SYNC_STRATEGY", "search") or "search").strip().lower()
+        if strategy not in {"search", "full"}:
+            raise ConfigError(f"CSM_SYNC_STRATEGY must be search or full, got {strategy!r}")
+
+        roots_raw = get("SYNC_ROOTS", "2000") or "2000"
+        roots: list[int] = []
+        for chunk in _csv(roots_raw):
+            try:
+                roots.append(int(chunk))
+            except ValueError as exc:
+                raise ConfigError(
+                    f"CSM_SYNC_ROOTS must be comma separated node ids, got {chunk!r}"
+                ) from exc
+        if not roots:
+            raise ConfigError("CSM_SYNC_ROOTS must contain at least one container node id")
+
+        groups_raw = get("IDENTITY_GROUPS", "") or ""
+        identity = Identity(
+            user=(get("IDENTITY_USER") or None),
+            groups=_csv(groups_raw),
+            display_name=(get("IDENTITY_DISPLAY_NAME") or None),
+        )
+
+        mime_raw = get("RENDITION_MIME_ALLOWLIST")
+        allowlist = (
+            _csv(mime_raw)
+            if mime_raw
+            else (
+                "application/pdf",
+                "image/png",
+                "image/jpeg",
+                "text/plain",
+                "text/html",
+            )
+        )
+
+        cache_dir = get("RENDITION_CACHE_DIR")
+        if not cache_dir:
+            cache_dir = str(Path("~").expanduser() / ".cache" / "content-server-mcp" / "renditions")
+
+        settings = cls(
+            base_url=normalize_base_url(base_url),
+            auth_mode=auth_mode,  # type: ignore[arg-type]
+            permission_mode=permission_mode,  # type: ignore[arg-type]
+            identity=identity,
+            username=get("USERNAME") or None,
+            password=get("PASSWORD") or None,
+            bearer_token=get("BEARER_TOKEN") or None,
+            otds_url=(get("OTDS_URL") or None),
+            otds_client_id=(get("OTDS_CLIENT_ID") or None),
+            otds_client_secret=(get("OTDS_CLIENT_SECRET") or None),
+            ticket_header=get("TICKET_HEADER", "OTCSTicket") or "OTCSTicket",
+            verify_tls=_bool(get("VERIFY_TLS", "true") or "true", field_name="CSM_VERIFY_TLS"),
+            ca_bundle=(get("CA_BUNDLE") or None),
+            timeout_seconds=_float(
+                get("TIMEOUT_SECONDS", "30") or "30", field_name="CSM_TIMEOUT_SECONDS", minimum=1.0
+            ),
+            max_retries=_int(
+                get("MAX_RETRIES", "4") or "4", field_name="CSM_MAX_RETRIES", minimum=0, maximum=10
+            ),
+            backoff_base_seconds=_float(
+                get("BACKOFF_BASE_SECONDS", "0.5") or "0.5",
+                field_name="CSM_BACKOFF_BASE_SECONDS",
+                minimum=0.0,
+            ),
+            backoff_max_seconds=_float(
+                get("BACKOFF_MAX_SECONDS", "20") or "20",
+                field_name="CSM_BACKOFF_MAX_SECONDS",
+                minimum=0.0,
+            ),
+            user_agent=get("USER_AGENT", DEFAULT_USER_AGENT) or DEFAULT_USER_AGENT,
+            db_path=get("DB_PATH", "content-server-mcp.db") or "content-server-mcp.db",
+            sync_strategy=strategy,  # type: ignore[arg-type]
+            sync_roots=tuple(roots),
+            sync_page_size=_int(
+                get("SYNC_PAGE_SIZE", "100") or "100",
+                field_name="CSM_SYNC_PAGE_SIZE",
+                minimum=1,
+                maximum=1000,
+            ),
+            sync_max_pages_per_pass=_int(
+                get("SYNC_MAX_PAGES_PER_PASS", "500") or "500",
+                field_name="CSM_SYNC_MAX_PAGES_PER_PASS",
+                minimum=1,
+            ),
+            sync_interval_seconds=_int(
+                get("SYNC_INTERVAL_SECONDS", "900") or "900",
+                field_name="CSM_SYNC_INTERVAL_SECONDS",
+                minimum=0,
+            ),
+            sync_lag_warn_seconds=_int(
+                get("SYNC_LAG_WARN_SECONDS", "1800") or "1800",
+                field_name="CSM_SYNC_LAG_WARN_SECONDS",
+                minimum=0,
+            ),
+            sync_lag_fail_seconds=_int(
+                get("SYNC_LAG_FAIL_SECONDS", "21600") or "21600",
+                field_name="CSM_SYNC_LAG_FAIL_SECONDS",
+                minimum=0,
+            ),
+            full_resync_interval_seconds=_int(
+                get("FULL_RESYNC_INTERVAL_SECONDS", "86400") or "86400",
+                field_name="CSM_FULL_RESYNC_INTERVAL_SECONDS",
+                minimum=0,
+            ),
+            rendition_cache_dir=cache_dir,
+            rendition_max_bytes=_int(
+                get("RENDITION_MAX_BYTES", str(32 * 1024 * 1024)) or "33554432",
+                field_name="CSM_RENDITION_MAX_BYTES",
+                minimum=1024,
+            ),
+            rendition_mime_allowlist=allowlist,
+            max_search_limit=_int(
+                get("MAX_SEARCH_LIMIT", "100") or "100",
+                field_name="CSM_MAX_SEARCH_LIMIT",
+                minimum=1,
+                maximum=1000,
+            ),
+            log_level=(get("LOG_LEVEL", "INFO") or "INFO").upper(),
+        )
+        settings.validate()
+        return settings
+
+    def validate(self) -> None:
+        """Fail fast on combinations that would silently misbehave."""
+        if self.auth_mode in {"ticket", "basic"} and not (self.username and self.password):
+            raise ConfigError(
+                f"CSM_AUTH_MODE={self.auth_mode} needs CSM_USERNAME and CSM_PASSWORD",
+                hint="For a service-to-service setup use CSM_AUTH_MODE=bearer with an OTDS token.",
+            )
+        if self.auth_mode == "bearer" and not (
+            self.bearer_token or (self.otds_client_id and self.otds_client_secret)
+        ):
+            raise ConfigError(
+                "CSM_AUTH_MODE=bearer needs CSM_BEARER_TOKEN, or CSM_OTDS_CLIENT_ID + CSM_OTDS_CLIENT_SECRET",
+            )
+        if self.auth_mode == "otds_ticket" and not (
+            self.otds_url and self.username and self.password
+        ):
+            raise ConfigError(
+                "CSM_AUTH_MODE=otds_ticket needs CSM_OTDS_URL, CSM_USERNAME and CSM_PASSWORD"
+            )
+        if self.permission_mode == "mirror" and not self.identity.user:
+            raise ConfigError(
+                "CSM_PERMISSION_MODE=mirror needs CSM_IDENTITY_USER",
+                hint="Mirroring evaluates ACLs locally, so it must know whose permissions to "
+                "evaluate. Set CSM_IDENTITY_USER or switch to passthrough.",
+            )
+        if self.sync_lag_fail_seconds <= self.sync_lag_warn_seconds:
+            raise ConfigError(
+                "CSM_SYNC_LAG_FAIL_SECONDS must be greater than CSM_SYNC_LAG_WARN_SECONDS"
+            )
+
+    # ---- presentation -------------------------------------------------
+
+    def redacted(self) -> dict[str, Any]:
+        """The only safe shape to log or return. Secrets become booleans."""
+
+        def present(value: str | None) -> str | None:
+            return "<set>" if value else None
+
+        return {
+            "base_url": self.base_url,
+            "auth_mode": self.auth_mode,
+            "permission_mode": self.permission_mode,
+            "identity": self.identity.to_dict(),
+            "username": present(self.username),
+            "password": present(self.password),
+            "bearer_token": present(self.bearer_token),
+            "otds_url": self.otds_url,
+            "otds_client_id": present(self.otds_client_id),
+            "otds_client_secret": present(self.otds_client_secret),
+            "ticket_header": self.ticket_header,
+            "verify_tls": self.verify_tls,
+            "ca_bundle": self.ca_bundle,
+            "timeout_seconds": self.timeout_seconds,
+            "max_retries": self.max_retries,
+            "db_path": self.db_path,
+            "sync_strategy": self.sync_strategy,
+            "sync_roots": list(self.sync_roots),
+            "sync_page_size": self.sync_page_size,
+            "sync_interval_seconds": self.sync_interval_seconds,
+            "rendition_cache_dir": self.rendition_cache_dir,
+            "rendition_max_bytes": self.rendition_max_bytes,
+            "rendition_mime_allowlist": list(self.rendition_mime_allowlist),
+            "max_search_limit": self.max_search_limit,
+            "log_level": self.log_level,
+        }
+
+    def with_overrides(self, **kwargs: Any) -> Settings:
+        return replace(self, **kwargs)
+
+
+def load_settings(env: Mapping[str, str] | None = None, config_file: str | None = None) -> Settings:
+    """Build settings from a TOML file (optional) and the environment.
+
+    The file is a convenience for CLI use; it is read with ``tomllib`` on 3.11+
+    and ``tomli``-free on 3.10 by falling back to a tiny parser for the flat
+    ``key = "value"`` shape this project needs. Env always wins.
+    """
+    merged: dict[str, str] = {}
+    if config_file:
+        merged.update(_read_toml_flat(Path(config_file)))
+    if env is None:
+        merged.update(os.environ)
+    else:
+        merged.update(env)
+    return Settings.from_env(merged)
+
+
+def _read_toml_flat(path: Path) -> dict[str, str]:
+    try:
+        import tomllib  # type: ignore[import-not-found]
+    except ModuleNotFoundError:  # Python 3.10
+        return _read_flat_config(path)
+    with path.open("rb") as handle:
+        data = tomllib.load(handle)
+    flat: dict[str, str] = {}
+    for key, value in data.items():
+        if isinstance(value, bool):
+            flat[ENV_PREFIX + key.upper()] = "true" if value else "false"
+        elif isinstance(value, (int, float, str)):
+            flat[ENV_PREFIX + key.upper()] = str(value)
+        elif isinstance(value, list):
+            flat[ENV_PREFIX + key.upper()] = ",".join(str(item) for item in value)
+    return flat
+
+
+def _read_flat_config(path: Path) -> dict[str, str]:
+    """Minimal ``KEY = value`` reader for Python 3.10, where tomllib is absent."""
+    flat: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        cleaned = value.strip()
+        if cleaned.startswith("[") and cleaned.endswith("]"):
+            # Inline lists ("SYNC_ROOTS = [2000, 2001]") become the comma
+            # separated form the environment uses.
+            items = [item.strip().strip('"').strip("'") for item in cleaned[1:-1].split(",")]
+            cleaned = ",".join(item for item in items if item)
+        else:
+            cleaned = cleaned.strip('"').strip("'")
+        flat[ENV_PREFIX + key.strip().upper()] = cleaned
+    return flat
