@@ -143,3 +143,30 @@ one place.
 
 Mirror mode is the expensive one. That is the price of local enforcement, and the
 reason passthrough is the default.
+
+
+## The mirror file belongs to one deployment
+
+`CSM_DB_PATH` is not a scratch cache. Its rows are one repository's metadata,
+tombstones and cached ACLs, read as one account and - in mirror mode - evaluated
+for one identity. So the store writes a binding on first open and compares it on
+every later open:
+
+| field | what it is |
+| --- | --- |
+| `server` | the normalized base URL (scheme, host, port, context path) |
+| `roots` | the configured `CSM_SYNC_ROOTS` |
+| `permission_mode` | `passthrough` or `mirror` |
+| `identity` | the mirrored principal (`CSM_IDENTITY_USER`), or none |
+| `account` | the authenticated account (`CSM_USERNAME`) |
+
+Any difference is a refusal - `mirror_binding_mismatch`, naming the fields that
+differ - not a warning. Reusing one file for two servers would answer questions
+about one deployment with another's cached ACLs and tombstones, and a mirror that
+reports the wrong deployment's permissions is worse than no mirror at all.
+
+What a deployer must do: give each deployment its own `CSM_DB_PATH`. Changing
+roots, mode or principal is a new deployment; point it at a fresh file (or delete
+the old one) and let the first full pass populate it. The refusal happens at open,
+before any request is served, so a misconfigured start fails loudly instead of
+answering with stale foreign data.

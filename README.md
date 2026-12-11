@@ -173,6 +173,7 @@ documents all of them. The ones that change behaviour:
 | `CSM_EXPOSE_RAW_ACL` | `false` | operator-only: let `cs_permissions` return a node's whole ACL instead of the caller's own entries (refused in mirror mode) |
 | `CSM_IDENTITY_USER` / `CSM_IDENTITY_GROUPS` | - | whose ACLs to enforce in mirror mode |
 | `CSM_SYNC_ROOTS` | `2000` | container node ids to mirror |
+| `CSM_DB_PATH` | `content-server-mcp.db` | mirror file; bound to one server, root scope, mode and principal at open - [docs/sync.md](docs/sync.md) |
 | `CSM_SYNC_STRATEGY` | `search` | `search` (delta + targeted deletion check) or `full` (always walk) |
 | `CSM_SYNC_INTERVAL_SECONDS` | `900` | how often the daemon syncs, if you run one |
 | `CSM_SYNC_LAG_WARN_SECONDS` / `..._FAIL_SECONDS` | `1800` / `21600` | when health turns `degraded` / `down` |

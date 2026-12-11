@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from typing import Any
+from urllib.parse import urlsplit
 
 from .client import ContentServerClient
 from .config import Identity, Settings
@@ -67,7 +68,7 @@ class ConnectorService:
             else build_auth(transport, settings)
         )
         client = ContentServerClient(settings, transport)
-        store = Store(settings.db_path)
+        store = Store(settings.db_path, binding=_mirror_binding(settings))
         identity = settings.identity
         identity_source = "configured"
         if settings.permission_mode == "mirror" and not identity.groups:
@@ -540,6 +541,31 @@ class ConnectorService:
             return 0
         latest: NodeVersion = versions[-1]
         return latest.version_number
+
+
+def _mirror_binding(settings: Settings) -> dict[str, Any]:
+    """What this mirror belongs to: server, root scope, mode and principal.
+
+    The mirror is metadata and ACLs for one repository, read as one account and
+    evaluated for one identity. Any of those changing means the file describes a
+    different deployment, and the store refuses it rather than answering from
+    another deployment's cache.
+    """
+    return {
+        "server": _server_identity(settings.base_url),
+        "roots": list(settings.sync_roots),
+        "permission_mode": settings.permission_mode,
+        "identity": settings.identity.user,
+        "account": settings.username,
+    }
+
+
+def _server_identity(base_url: str) -> str:
+    """A comparable form of the base URL: origin plus context path."""
+    parts = urlsplit(base_url)
+    path = (parts.path or "").rstrip("/")
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return f"{parts.scheme.lower()}://{(parts.hostname or '').lower()}:{port}{path}"
 
 
 def _resolve_groups(

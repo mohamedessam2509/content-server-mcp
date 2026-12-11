@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .errors import MirrorBindingMismatch
 from .models import ChangeRecord, Node, PermissionEntry
 
 logger = logging.getLogger(__name__)
@@ -126,10 +127,21 @@ class NodeRow:
     synced_at: str
 
 
-class Store:
-    """SQLite-backed metadata mirror."""
+BINDING_KEY = "mirror_binding"
 
-    def __init__(self, path: str) -> None:
+
+class Store:
+    """SQLite-backed metadata mirror.
+
+    A mirror belongs to one repository, one root scope, one permission mode and
+    one principal: its rows are that deployment's cached metadata and ACLs. Opening
+    the same file for a different server - or with a different mirrored identity -
+    would evaluate one deployment's cached grants for another, so the store is
+    bound on first open and refuses a file bound to something else. The operator
+    gets a refusal naming the difference, not a silently shared mirror.
+    """
+
+    def __init__(self, path: str, *, binding: dict[str, Any] | None = None) -> None:
         self.path = path
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -142,6 +154,8 @@ class Store:
         self._conn.executescript(_SCHEMA)
         self.fts_available = self._enable_fts()
         self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        if binding is not None:
+            self._bind(binding)
 
     def _enable_fts(self) -> bool:
         try:
@@ -153,6 +167,57 @@ class Store:
 
     def close(self) -> None:
         self._conn.close()
+
+    # ---- binding ------------------------------------------------------
+
+    def _bind(self, binding: dict[str, Any]) -> None:
+        """Record what this mirror belongs to, or refuse a file bound elsewhere.
+
+        Written once, on first open, and compared on every later open. A
+        difference in any field is a refusal: the file carries tombstones and ACLs
+        that describe the deployment that wrote them, and reusing them for another
+        server or another principal would answer questions about one deployment
+        from another deployment's data.
+        """
+        stored = self.get_state(BINDING_KEY)
+        wanted = _canonical_binding(binding)
+        if stored is None:
+            self.set_state(BINDING_KEY, json.dumps(wanted, sort_keys=True))
+            return
+        try:
+            existing = json.loads(stored)
+        except json.JSONDecodeError:
+            raise MirrorBindingMismatch(
+                f"the mirror at {self.path} carries an unreadable binding record",
+                details={"path": self.path},
+            ) from None
+        if not isinstance(existing, dict):
+            raise MirrorBindingMismatch(
+                f"the mirror at {self.path} carries an unreadable binding record",
+                details={"path": self.path},
+            )
+        differences = {
+            field: {"mirror": existing.get(field), "requested": wanted.get(field)}
+            for field in sorted(set(existing) | set(wanted))
+            if existing.get(field) != wanted.get(field)
+        }
+        if differences:
+            fields = ", ".join(sorted(differences))
+            raise MirrorBindingMismatch(
+                f"the mirror at {self.path} was opened for a different deployment "
+                f"({fields} differ); refusing to reuse it",
+                details={"path": self.path, "differences": differences},
+            )
+
+    def binding(self) -> dict[str, Any] | None:
+        stored = self.get_state(BINDING_KEY)
+        if stored is None:
+            return None
+        try:
+            parsed = json.loads(stored)
+        except json.JSONDecodeError:  # pragma: no cover - written by _bind
+            return None
+        return parsed if isinstance(parsed, dict) else None
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -512,6 +577,17 @@ def _row_to_node_row(row: sqlite3.Row) -> NodeRow:
         acl_synced_at=row["acl_synced_at"],
         synced_at=row["synced_at"],
     )
+
+
+def _canonical_binding(binding: dict[str, Any]) -> dict[str, Any]:
+    """A comparable form of a binding: no case, no ordering, no None-vs-missing."""
+    canonical: dict[str, Any] = {}
+    for field in ("server", "permission_mode", "identity", "account"):
+        value = binding.get(field)
+        canonical[field] = value.strip().lower() if isinstance(value, str) else None
+    roots = binding.get("roots") or ()
+    canonical["roots"] = sorted(int(root) for root in roots)
+    return canonical
 
 
 def _parse_acl(raw: str | None) -> tuple[PermissionEntry, ...]:
