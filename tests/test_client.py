@@ -212,8 +212,13 @@ def test_lql_where_keeps_an_or_clause_together() -> None:
 
 
 def test_search_pagination_from_the_paging_block() -> None:
+    # A full middle page: the server reports 3 pages of 10, so page 2 carries 10
+    # rows. A short page here would contradict the paging block (see
+    # test_a_short_middle_page_is_a_protocol_error).
     payload = {
-        "results": [{"data": {"properties": {"id": 1, "name": "a"}}}],
+        "results": [
+            {"data": {"properties": {"id": index, "name": f"a{index}"}}} for index in range(10)
+        ],
         "collection": {"paging": {"total_count": 25, "page_total": 3, "page": 2, "limit": 10}},
     }
     client, _ = make_client([payload])

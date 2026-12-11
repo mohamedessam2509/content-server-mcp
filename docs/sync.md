@@ -205,3 +205,32 @@ Two races are closed in the store rather than trusted to timing:
   and an agent-triggered pass cannot interleave their reads and writes. A second
   writer waits `CSM_SYNC_WRITER_LOCK_SECONDS` (default 30) and then gets
   `sync_busy`.
+
+
+## A page that contradicts its own paging
+
+Three shapes are protocol errors rather than short pages, because a sync that
+reads them as "the end" advances a cursor past rows nobody saw:
+
+* a page numbered past `page_total`;
+* more rows than `total_count`;
+* a page that claims more pages follow but carries fewer rows than were requested.
+
+And a delta whose rows add up to fewer than the `total_count` the server reported
+for the window is recorded as incomplete, with the cursor left where it was.
+
+## When a root keeps failing
+
+A failing root stalls the delta (the cursor does not advance, which is the safe
+direction) but it used to stall it silently. Now each root's consecutive failures
+are counted in the mirror and, at `CSM_ROOT_FAILURE_THRESHOLD` (default 3), the
+root is reported as stalled:
+
+* `cs_sync_status` lists it under `stalled_roots`, with the last error and time;
+* the health report's `sync_roots` check turns `degraded` and names the roots;
+* `content-server-mcp sync --reconcile` is the way out: it records the request
+  (`reconcile_requested_at`), runs a full walk instead of a delta, and clears the
+  counters when that walk completes.
+
+The request is recorded rather than implied, so an operator can see that a
+reconciliation was asked for and whether it succeeded.

@@ -949,6 +949,33 @@ def _page(
     info = paging_info(payload)
     total = info.get("total_count")
     page_total = info.get("page_total")
+    # A body that contradicts its own paging block is a mangled or truncated
+    # answer, not a short page. Reading it as one would end a walk early and move a
+    # cursor past rows nobody saw.
+    if page_total is not None and page_total > 0 and page > page_total:
+        raise ProtocolError(
+            f"{call} answered page {page} of a body that reports {page_total} pages",
+            details={"call": call, "page": page, "page_total": page_total},
+        )
+    if total is not None and len(nodes) > total:
+        raise ProtocolError(
+            f"{call} answered {len(nodes)} rows for a body that reports total_count={total}",
+            details={"call": call, "page": page, "rows": len(nodes), "total_count": total},
+        )
+    if page_total is not None and page < page_total and 0 < len(nodes) < limit:
+        # The server says there are more pages and this one is short: rows are
+        # missing from a page that claims to be full.
+        raise ProtocolError(
+            f"{call} answered page {page} of {page_total} with {len(nodes)} of "
+            f"{limit} requested rows",
+            details={
+                "call": call,
+                "page": page,
+                "page_total": page_total,
+                "rows": len(nodes),
+                "limit": limit,
+            },
+        )
     if not nodes:
         # An empty page is a real answer for an empty container or a search with
         # no hits. It is a contradiction when the same body says there are rows

@@ -153,7 +153,15 @@ def cmd_sync(args: argparse.Namespace) -> int:
     _configure_logging(settings.log_level)
     service = ConnectorService.from_settings(settings)
     try:
-        result = service.sync_now(mode=args.mode, max_seconds=args.max_seconds)
+        if getattr(args, "reconcile", False):
+            # The recovery path for a root that cannot be trusted: walk the roots
+            # again instead of advancing a cursor, and record that this was asked
+            # for so it is visible in status and health.
+            requested = service.sync.request_reconciliation(reason="operator ran sync --reconcile")
+            result = service.sync_now(mode="full", max_seconds=args.max_seconds)
+            result["reconciliation"] = requested
+        else:
+            result = service.sync_now(mode=args.mode, max_seconds=args.max_seconds)
         _emit(result)
         return 0 if result["pass"]["complete"] else 1
     except ConnectorError as exc:
@@ -251,6 +259,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sync = subparsers.add_parser("sync", help="Run one sync pass")
     sync.add_argument("--mode", choices=["incremental", "full"], default="incremental")
+    sync.add_argument(
+        "--reconcile",
+        action="store_true",
+        help="request a full walk of the sync roots and run it, instead of advancing a "
+        "cursor; use it when cs_sync_status reports stalled_roots",
+    )
     sync.add_argument("--max-seconds", type=float, default=120.0)
     sync.set_defaults(func=cmd_sync)
 

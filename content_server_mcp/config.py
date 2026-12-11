@@ -206,6 +206,7 @@ class Settings:
     sync_delta_where: str = DEFAULT_DELTA_WHERE
     sync_delta_overlap_seconds: int = 300
     sync_writer_lock_seconds: int = 30
+    root_failure_threshold: int = 3
 
     rendition_cache_dir: str = ""
     rendition_max_bytes: int = 32 * 1024 * 1024
@@ -384,6 +385,11 @@ class Settings:
                 field_name="CSM_SYNC_DELTA_OVERLAP_SECONDS",
                 minimum=0,
             ),
+            root_failure_threshold=_int(
+                get("ROOT_FAILURE_THRESHOLD", "3") or "3",
+                field_name="CSM_ROOT_FAILURE_THRESHOLD",
+                minimum=1,
+            ),
             sync_writer_lock_seconds=_int(
                 get("SYNC_WRITER_LOCK_SECONDS", "30") or "30",
                 field_name="CSM_SYNC_WRITER_LOCK_SECONDS",
@@ -503,6 +509,7 @@ class Settings:
             "sync_delta_where": self.sync_delta_where,
             "sync_delta_overlap_seconds": self.sync_delta_overlap_seconds,
             "sync_writer_lock_seconds": self.sync_writer_lock_seconds,
+            "root_failure_threshold": self.root_failure_threshold,
             "rendition_cache_dir": self.rendition_cache_dir,
             "rendition_max_bytes": self.rendition_max_bytes,
             "rendition_mime_allowlist": list(self.rendition_mime_allowlist),

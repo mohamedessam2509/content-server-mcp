@@ -43,6 +43,7 @@ empty an agent's view of the repository, which is worse than a stale entry.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -66,6 +67,8 @@ STATE_LAST_FULL = "last_full_at"
 STATE_LAST_ERROR = "last_error"
 STATE_LAST_ERROR_AT = "last_error_at"
 STATE_FAILED_PASSES = "failed_passes"
+STATE_ROOT_FAILURES = "root_failures"
+STATE_RECONCILE = "reconcile_requested_at"
 
 
 @dataclass
@@ -117,9 +120,70 @@ class SyncEngine:
             "failed_passes": int(self.store.get_state(STATE_FAILED_PASSES, "0") or 0),
             "last_pass": last,
             "running": self._lock.locked(),
+            "stalled_roots": self.stalled_roots(),
+            "reconcile_requested_at": self.store.get_state(STATE_RECONCILE),
             "strategy": self.settings.sync_strategy,
             "change_seq": self.store.last_seq(),
         }
+
+    # ---- per-root health and recovery ---------------------------------
+
+    def root_failures(self) -> dict[str, dict[str, Any]]:
+        raw = self.store.get_state(STATE_ROOT_FAILURES, "{}") or "{}"
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:  # pragma: no cover - written here only
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    def stalled_roots(self) -> list[dict[str, Any]]:
+        """Roots that have failed often enough to need an operator.
+
+        A root that keeps failing stalls every delta pass (the cursor does not
+        advance, which is the safe direction) but nothing told the operator, so the
+        mirror just went quietly stale. These are the roots to reconcile.
+        """
+        threshold = self.settings.root_failure_threshold
+        return [
+            {"root": int(root), **record}
+            for root, record in sorted(self.root_failures().items(), key=lambda item: int(item[0]))
+            if int(record.get("failures", 0)) >= threshold
+        ]
+
+    def request_reconciliation(self, *, reason: str = "operator request") -> dict[str, Any]:
+        """Ask for a full walk, and say so, instead of silently advancing a cursor.
+
+        This is the recovery path for a root that cannot be trusted: the next pass
+        walks the tree from the roots again (the only mechanism that can re-establish
+        which nodes exist), and the request is recorded so it is visible in
+        ``status()`` and in health rather than living in someone's memory.
+        """
+        now = utc_now()
+        self.store.set_state(STATE_RECONCILE, now)
+        self.store.set_state("reconcile_reason", reason)
+        return {"ok": True, "reconcile_requested_at": now, "reason": reason}
+
+    def _record_root_failure(self, root: int, reason: str) -> None:
+        failures = self.root_failures()
+        record = failures.get(str(root)) or {"failures": 0}
+        record["failures"] = int(record.get("failures", 0)) + 1
+        record["last_error"] = reason
+        record["last_at"] = utc_now()
+        failures[str(root)] = record
+        self.store.set_state(STATE_ROOT_FAILURES, json.dumps(failures, sort_keys=True))
+        if record["failures"] == self.settings.root_failure_threshold:
+            logger.error(
+                "sync root %s has failed %d times in a row (%s); the mirror is stale for that "
+                "root. Run `content-server-mcp sync --reconcile` once it is reachable again.",
+                root,
+                record["failures"],
+                reason,
+            )
+
+    def _clear_root_failure(self, root: int) -> None:
+        failures = self.root_failures()
+        if failures.pop(str(root), None) is not None:
+            self.store.set_state(STATE_ROOT_FAILURES, json.dumps(failures, sort_keys=True))
 
     def run(self, *, mode: str = "incremental", deadline_seconds: float | None = None) -> SyncStats:
         """Run one pass.
@@ -144,6 +208,10 @@ class SyncEngine:
                 timeout_seconds=self.settings.sync_writer_lock_seconds
             ):
                 try:
+                    if self.store.get_state(STATE_RECONCILE) and mode != "full":
+                        # A reconciliation was asked for: walk the roots again rather
+                        # than advance a cursor nobody can trust.
+                        mode = "full"
                     if (
                         mode == "full"
                         or self.settings.sync_strategy == "full"
@@ -200,17 +268,32 @@ class SyncEngine:
         # then carry as live rows no configured root accounts for.
         for root in self.settings.sync_roots:
             page = 1
+            received = 0
+            reported_total: int | None = None
+            root_failed = False
             while True:
                 if _expired(deadline, self._monotonic):
                     stats.complete = False
                     stats.errors.append("deadline reached before the delta finished")
                     return
-                result = self.client.search(
-                    where=where,
-                    parent_id=root,
-                    page=page,
-                    limit=self.settings.sync_page_size,
-                )
+                try:
+                    result = self.client.search(
+                        where=where,
+                        parent_id=root,
+                        page=page,
+                        limit=self.settings.sync_page_size,
+                    )
+                except ConnectorError as exc:
+                    # One root failing does not excuse the others, and it does not
+                    # advance the cursor either: the pass is incomplete either way.
+                    self._record_root_failure(root, f"{exc.code}: {exc.message}")
+                    stats.complete = False
+                    stats.errors.append(f"delta of root {root} failed: {exc.code}: {exc.message}")
+                    root_failed = True
+                    break
+                if reported_total is None:
+                    reported_total = result.total
+                received += len(result.nodes)
                 stats.pages += 1
                 pages += 1
                 if not result.nodes:
@@ -249,6 +332,18 @@ class SyncEngine:
                         "in the delta"
                     )
                     return
+
+            if root_failed:
+                continue
+            self._clear_root_failure(root)
+            if reported_total is not None and received < reported_total:
+                # The server said how many rows the window holds and the walk saw
+                # fewer. That is a short or filtered answer, not a complete one.
+                stats.complete = False
+                stats.errors.append(
+                    f"delta of root {root} returned {received} of the {reported_total} rows "
+                    "the server reported"
+                )
 
         # Targeted deletion check: a container whose modify date moved may have
         # lost children. Only containers that appear in the delta are re-listed.
@@ -476,6 +571,12 @@ class SyncEngine:
             # The cursor is the pass start time, so anything modified while the
             # pass ran is re-read next time rather than skipped.
             self.store.set_state(STATE_CURSOR, started_at)
+            if stats.mode == "full":
+                # A completed walk read every root, so every per-root failure it
+                # disproved is cleared - that is what makes the reconciliation a
+                # recovery rather than a marker that stays red for ever.
+                self.store.set_state(STATE_ROOT_FAILURES, "{}")
+                self.store.set_state(STATE_RECONCILE, "")
             self.store.set_state(STATE_LAST_OK, utc_now())
             self.store.set_state(STATE_LAST_ERROR, "")
             self.store.set_state(STATE_FAILED_PASSES, "0")

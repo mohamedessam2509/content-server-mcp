@@ -429,6 +429,110 @@ def test_a_search_hit_may_not_revive_a_tombstone(service: Any, repository: Any) 
     assert service.store.get_node(3004) is None
 
 
+def test_a_short_middle_page_is_a_protocol_error() -> None:
+    """The server says there are more pages and this one is short: rows are missing."""
+    settings = Settings.from_env(
+        {
+            "CSM_BASE_URL": "https://cs.example.com/otcs/cs.exe",
+            "CSM_USERNAME": "u",
+            "CSM_PASSWORD": PASSWORD,
+        }
+    )
+    transport = _FakeTransport(
+        [
+            {
+                "results": [{"data": {"properties": {"id": 1, "name": "a"}}}],
+                "collection": {
+                    "paging": {"total_count": 25, "page_total": 3, "page": 1, "limit": 10}
+                },
+            }
+        ]
+    )
+    client = ContentServerClient(settings, transport)  # type: ignore[arg-type]
+    with pytest.raises(ProtocolError) as excinfo:
+        client.search(query="contract", limit=10, page=1)
+    assert "requested rows" in str(excinfo.value)
+
+
+def test_a_page_past_the_last_page_is_a_protocol_error() -> None:
+    settings = Settings.from_env(
+        {
+            "CSM_BASE_URL": "https://cs.example.com/otcs/cs.exe",
+            "CSM_USERNAME": "u",
+            "CSM_PASSWORD": PASSWORD,
+        }
+    )
+    transport = _FakeTransport(
+        [
+            {
+                "results": [{"data": {"properties": {"id": 1, "name": "a"}}}],
+                "collection": {"paging": {"total_count": 5, "page_total": 1, "page": 4}},
+            }
+        ]
+    )
+    client = ContentServerClient(settings, transport)  # type: ignore[arg-type]
+    with pytest.raises(ProtocolError) as excinfo:
+        client.list_children(2000, page=4, limit=10)
+    assert "reports 1 pages" in str(excinfo.value)
+
+
+def test_a_root_that_returns_fewer_rows_than_it_reported_marks_the_pass_incomplete(
+    service: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A short answer inside the paging block is not a complete window."""
+    service.sync.run(mode="full")
+    cursor = service.store.get_state("search_cursor")
+    original = service.client.search
+
+    def short(**kwargs: Any) -> Any:
+        page = original(**kwargs)
+        if kwargs.get("parent_id") == ROOT and kwargs.get("page") == 1:
+            return SearchPage(
+                nodes=page.nodes[:1],
+                total=(page.total or 0) + 5,
+                page=1,
+                limit=kwargs.get("limit", 10),
+                has_more=False,
+            )
+        return page
+
+    monkeypatch.setattr(service.client, "search", short)
+    stats = service.sync.run(mode="incremental")
+    assert stats.complete is False
+    assert any("the server reported" in error for error in stats.errors)
+    assert service.store.get_state("search_cursor") == cursor
+
+
+def test_a_persistently_failing_root_is_visible_and_recoverable(
+    service: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A broken root stalls the cursor; the operator gets a named root and a way out."""
+    service.sync.run(mode="full")
+
+    def broken(**kwargs: Any) -> Any:
+        raise UpstreamUnavailable("root is unreachable")
+
+    monkeypatch.setattr(service.client, "search", broken)
+    for _ in range(service.settings.root_failure_threshold):
+        assert service.sync.run(mode="incremental").complete is False
+
+    status = service.sync.status()
+    assert [item["root"] for item in status["stalled_roots"]] == [ROOT]
+    checks = {check["name"]: check for check in service.health_check()["health"]["checks"]}
+    assert checks["sync_roots"]["status"] == "degraded"
+    assert str(ROOT) in checks["sync_roots"]["detail"]
+
+    monkeypatch.undo()
+    requested = service.sync.request_reconciliation(reason="test")
+    assert requested["reconcile_requested_at"]
+    stats = service.sync.run(mode="incremental")
+    # The request forces the full walk that a delta cannot be.
+    assert stats.mode == "full"
+    assert stats.complete is True
+    assert service.sync.status()["stalled_roots"] == []
+    assert not service.sync.status()["reconcile_requested_at"]
+
+
 # --- failure semantics ------------------------------------------------------
 
 

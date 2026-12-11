@@ -134,6 +134,7 @@ class HealthService:
             )
 
         checks.append(self._sync_lag_check())
+        checks.append(self._sync_roots_check())
         checks.append(self._mirror_check())
         checks.append(self._error_rate_check())
 
@@ -199,6 +200,34 @@ class HealthService:
             )
         return Check(
             name="sync_lag", status=OK, detail=f"mirror is {int(lag_value)}s stale", data=data
+        )
+
+    def _sync_roots_check(self) -> Check:
+        """Are the configured roots being read at all?
+
+        A root that keeps failing stalls the delta (the cursor does not advance) and
+        used to do so silently: health said "degraded" about lag without saying
+        which root to fix. This names them and the command that reconciles them.
+        """
+        stalled = self.sync.stalled_roots()
+        reconcile = self.sync.status().get("reconcile_requested_at")
+        data: dict[str, Any] = {"stalled_roots": stalled, "reconcile_requested_at": reconcile}
+        if stalled:
+            roots = ", ".join(str(item["root"]) for item in stalled)
+            return Check(
+                name="sync_roots",
+                status=DEGRADED,
+                detail=(
+                    f"sync root(s) {roots} keep failing, so the mirror is stale for them; "
+                    "run `content-server-mcp sync --reconcile` once they are reachable"
+                ),
+                data=data,
+            )
+        return Check(
+            name="sync_roots",
+            status=OK,
+            detail=f"{len(self.settings.sync_roots)} configured root(s) reading normally",
+            data=data,
         )
 
     def _mirror_check(self) -> Check:
