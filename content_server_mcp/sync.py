@@ -577,14 +577,20 @@ class SyncEngine:
         ``everything live minus everything seen``: rebuilding it from the walk alone
         would leave the roots walked in an earlier pass looking like candidates, and
         re-reading every one of them is both expensive and a wrong "moved" count.
+
+        So does the moment the walk began. A walk split across passes is one walk, and
+        the cursor it earns is the first pass's start: advancing it to a later pass's
+        start declares the interval between the two read, and nothing searched it.
         """
         continuation = self._load_continuation()
         resumed = continuation is not None and continuation.get("kind") == "full"
         roots_done: set[int] = set()
         seen: set[int] = set()
+        walk_start = stats.started_at
         if resumed and continuation is not None:
             roots_done = {int(root) for root in continuation.get("roots_done") or ()}
             seen = {int(node_id) for node_id in continuation.get("seen") or ()}
+            walk_start = str(continuation.get("started_at") or stats.started_at)
             logger.info(
                 "resuming an unfinished full walk: %d root(s) already walked, %d node(s) "
                 "already accounted for",
@@ -598,7 +604,9 @@ class SyncEngine:
             if _expired(deadline, self._monotonic):
                 stats.complete = False
                 stats.errors.append("deadline reached before the walk finished")
-                self._save_walk_continuation(roots_done, seen, "the walk did not finish")
+                self._save_walk_continuation(
+                    roots_done, seen, walk_start, "the walk did not finish"
+                )
                 return
             try:
                 root_node = self.client.get_node(root)
@@ -619,7 +627,7 @@ class SyncEngine:
         if not complete:
             stats.complete = False
             stats.errors.append("deletions skipped: the walk did not complete")
-            self._save_walk_continuation(roots_done, seen, "the walk did not complete")
+            self._save_walk_continuation(roots_done, seen, walk_start, "the walk did not complete")
             return
 
         # Every node the walk did not see is a candidate deletion, and each one is
@@ -632,7 +640,9 @@ class SyncEngine:
             if _expired(deadline, self._monotonic):
                 stats.complete = False
                 stats.errors.append("deadline reached before the deletion check finished")
-                self._save_walk_continuation(roots_done, seen, "the deletion check did not finish")
+                self._save_walk_continuation(
+                    roots_done, seen, walk_start, "the deletion check did not finish"
+                )
                 return
             if self._confirm_gone(node_id, stats):
                 # Resolved, either way: tombstoned, out of scope, or re-applied as
@@ -643,18 +653,30 @@ class SyncEngine:
             # it does not get to say the tree was walked: the interval keeps the walk
             # owed instead of waiting for the next one.
             self._save_walk_continuation(
-                roots_done, seen, "deletion candidates could not be verified"
+                roots_done, seen, walk_start, "deletion candidates could not be verified"
             )
             return
+        # The walk finished, so the cursor is the moment it began: everything modified
+        # after that is either in the mirror or owed to the next delta, and a walk that
+        # took several passes leaves nothing in the gaps between them.
+        stats.cursor_to = walk_start
         self.store.set_state(STATE_LAST_FULL, stats.started_at)
 
-    def _save_walk_continuation(self, roots_done: set[int], seen: set[int], reason: str) -> None:
-        """Persist where the walk got to, so the next pass continues instead of restarting."""
+    def _save_walk_continuation(
+        self, roots_done: set[int], seen: set[int], started_at: str, reason: str
+    ) -> None:
+        """Persist where the walk got to, so the next pass continues instead of restarting.
+
+        ``started_at`` is the moment the walk began, not the moment this pass began:
+        the resumed passes carry the first one forward so the cursor it eventually
+        earns is still the right one.
+        """
         self._save_continuation(
             {
                 "kind": "full",
                 "roots_done": sorted(roots_done),
                 "seen": sorted(seen),
+                "started_at": started_at,
                 "reason": reason,
             }
         )

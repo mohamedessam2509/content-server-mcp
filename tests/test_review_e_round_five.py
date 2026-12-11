@@ -92,3 +92,43 @@ def test_a_root_that_returned_fewer_rows_than_it_reported_is_not_done(
         assert "2000" not in service.sync.root_failures()
     finally:
         service.close()
+
+
+# --- N11: a resumed full walk keeps the start it first had ---------------------
+
+
+def test_a_resumed_full_walk_keeps_the_original_start_as_the_cursor(
+    service: Any, repository: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Advancing to the last pass's start stepped over changes to earlier roots."""
+    offset = _shifting_clock(monkeypatch)
+    service.sync.run(mode="full")
+
+    for node_id in (3001, 3002, 3003):
+        repository.touch(node_id)
+
+    # A budget that cannot finish the walk, so it stops part way and is owed.
+    service.sync.settings = dataclasses.replace(
+        service.sync.settings, sync_page_size=1, sync_max_pages_per_pass=2
+    )
+    interrupted = service.sync.run(mode="full")
+    assert interrupted.complete is False
+    continuation = service.sync.continuation()
+    assert continuation is not None and continuation["kind"] == "full"
+    walk_start = continuation["started_at"]
+    assert walk_start == interrupted.started_at, "the walk's own start is what travels"
+
+    # The next pass begins an hour later and finishes the walk. The cursor belongs to
+    # the walk's first pass: the hour in between was never searched by anything, and
+    # a change made to an already-walked root in it would otherwise be skipped.
+    offset["seconds"] = 3600
+    service.sync.settings = dataclasses.replace(
+        service.sync.settings, sync_page_size=100, sync_max_pages_per_pass=500
+    )
+    resumed = service.sync.run(mode="incremental")
+    assert resumed.mode == "full", "the owed walk runs instead of a delta"
+    assert resumed.complete is True
+    assert resumed.started_at != walk_start
+    assert service.store.get_state("search_cursor") == walk_start, (
+        "the cursor moved to the final pass's start instead of the walk's"
+    )
