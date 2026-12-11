@@ -54,7 +54,7 @@ from typing import Any
 
 from .client import ContentServerClient, modify_date_clause
 from .config import Settings
-from .errors import ConnectorError, NotFound, SyncBusy
+from .errors import CapabilityUnsupported, ConnectorError, NotFound, SyncBusy
 from .models import Node, SyncStats
 from .permissions import PermissionMirror
 from .store import Store, utc_now
@@ -194,6 +194,16 @@ class SyncEngine:
         reads the same record. The only exception is :class:`SyncBusy`, because
         refusing a second concurrent pass is a caller mistake, not a state.
         """
+        if self.settings.per_caller_identity:
+            # Per-caller mode has no process credential, so nothing can populate a
+            # mirror and nothing may answer from one: every read is live and
+            # authorized as the caller. Saying so is better than a pass that fails
+            # halfway with an authentication error.
+            raise CapabilityUnsupported(
+                "sync",
+                "per-caller identity has no process credential, so there is no mirror to "
+                "sync; every read is live and authorized as the caller",
+            )
         if not self._lock.acquire(blocking=False):
             raise SyncBusy()
         started_at = utc_now()

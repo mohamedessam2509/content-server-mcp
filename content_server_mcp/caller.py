@@ -34,6 +34,7 @@ while the upstream call acts as another.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -64,6 +65,21 @@ def caller_ticket(ticket: str | None) -> Iterator[None]:
         yield
     finally:
         _CALLER_TICKET.reset(token)
+
+
+def caller_cache_namespace() -> str | None:
+    """A stable, non-secret namespace for one caller's cached files.
+
+    Renditions land on disk, and in per-caller mode two callers must not share the
+    directory their downloads go to: a file one caller fetched for a node it may
+    read would otherwise sit at a path the next caller's fetch overwrites or, worse,
+    reuses. The namespace is a hash of the ticket, so it is stable for a session and
+    reveals nothing about the ticket itself.
+    """
+    ticket = current_caller_ticket()
+    if not ticket:
+        return None
+    return "caller-" + hashlib.sha256(ticket.encode("utf-8")).hexdigest()[:16]
 
 
 def ticket_from_headers(headers: Mapping[str, str] | None, header_name: str) -> str | None:

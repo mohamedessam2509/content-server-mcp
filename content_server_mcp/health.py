@@ -140,9 +140,23 @@ class HealthService:
                 )
             )
 
-        checks.append(self._sync_lag_check())
-        checks.append(self._sync_roots_check())
-        checks.append(self._mirror_check())
+        if self.settings.per_caller_identity:
+            # There is no mirror in per-caller mode: the process holds no credential,
+            # so nothing syncs and every read is live. Judging mirror freshness here
+            # would report a working connector as permanently degraded.
+            checks.append(
+                Check(
+                    name="mirror",
+                    status=OK,
+                    detail="not used in per-caller mode: every read is live and authorized "
+                    "as the caller",
+                    data={"per_caller_identity": True},
+                )
+            )
+        else:
+            checks.append(self._sync_lag_check())
+            checks.append(self._sync_roots_check())
+            checks.append(self._mirror_check())
         checks.append(self._error_rate_check())
 
         if deep and upstream_status == OK:

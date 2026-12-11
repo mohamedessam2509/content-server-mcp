@@ -47,12 +47,20 @@ turned on.
   identity locally; per-caller identity authorizes as whoever is calling. Mixing
   them would gate on one identity while the upstream call acted as another, so
   `Settings.validate` refuses the combination.
-* **The mirror is still per deployment.** `cs_local_search` and `cs_changes`
-  answer from a mirror synced by the process identity (or the configured identity
-  in mirror mode). Per-caller identity changes who the *live* calls act as; it
-  does not give each caller a private mirror. Treat local answers as the shared,
-  lagging snapshot they are, and use the live tools where the caller's own access
-  matters.
+* **There is no local mirror at all.** The process holds no credential, so nothing
+  can sync, and a mirror built by the process account would say nothing about what
+  a caller may see. So `cs_local_search`, `cs_changes`, `cs_sync_status` and
+  `cs_sync_now` are refused in this mode (`capability_unsupported`), sync cannot
+  run, and the health report says the mirror is not used instead of calling a
+  working connector stale. Use `cs_search`, `cs_get_node`, `cs_list_children`,
+  `cs_list_versions` and the rendition tools, which ask Content Server as the
+  caller.
+* **Every tool establishes the caller first.** A request without a ticket is
+  refused by every tool - including the ones that never touch Content Server - so
+  there is no path that answers from process state without knowing who is calling.
+* **Rendition downloads land in a per-caller directory.** The cache path is derived
+  from a hash of the caller's ticket, so two callers never share the directory
+  their downloads are written to, and the directory name reveals nothing.
 * **No refresh.** An expired or invalid caller ticket produces a 401 and the call
   fails. The connector does not re-authenticate: it has no credential for that
   caller and will not borrow one.

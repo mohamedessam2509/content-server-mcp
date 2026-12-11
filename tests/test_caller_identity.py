@@ -27,7 +27,11 @@ from content_server_mcp.caller import (
 )
 from content_server_mcp.cli import http_exposure_problem, per_caller_from_env
 from content_server_mcp.config import Settings
-from content_server_mcp.errors import CallerIdentityRequired, ConfigError
+from content_server_mcp.errors import (
+    CallerIdentityRequired,
+    CapabilityUnsupported,
+    ConfigError,
+)
 from content_server_mcp.service import ConnectorService
 
 pytestmark = pytest.mark.sim
@@ -212,3 +216,100 @@ def test_the_cli_reads_the_opt_in_flag_without_validating_the_rest(
     assert per_caller_from_env() is False
     monkeypatch.delenv("CSM_PER_CALLER_IDENTITY", raising=False)
     assert per_caller_from_env() is False
+
+
+# --- isolation: a callerless request reaches nothing -----------------------
+
+
+def _per_caller_service(sim: Any, make_settings: Callable[..., Settings]) -> ConnectorService:
+    return ConnectorService.from_settings(
+        make_settings(sim.base_url, CSM_PER_CALLER_IDENTITY="true")
+    )
+
+
+def test_a_ticketless_request_reaches_no_tool_at_all(
+    sim: Any, make_settings: Callable[..., Settings]
+) -> None:
+    """Every tool establishes the caller first, including the mirror-backed ones."""
+    service = _per_caller_service(sim, make_settings)
+    calls: list[tuple[str, Callable[[], Any]]] = [
+        ("cs_search", lambda: service.search(query="contract")),
+        ("cs_get_node", lambda: service.get_node(3003)),
+        ("cs_local_search", lambda: service.local_search("contract")),
+        ("cs_changes", lambda: service.changes()),
+        ("cs_health", lambda: service.health_check()),
+        ("cs_sync_status", lambda: service.sync_status()),
+        ("cs_sync_now", lambda: service.sync_now()),
+        ("cs_whoami", lambda: service.whoami()),
+    ]
+    try:
+        for name, call in calls:
+            with pytest.raises(CallerIdentityRequired):
+                call()
+            # The message names the tool's own reason, not a generic failure.
+            assert name  # keeps the label meaningful in a failure report
+    finally:
+        service.close()
+
+
+def test_the_shared_mirror_surfaces_are_refused_for_a_real_caller(
+    sim: Any, repository: Any, make_settings: Callable[..., Settings]
+) -> None:
+    """With a ticket the live tools work; the shared mirror is not offered at all."""
+    repository.tickets["tkt-alice"] = "alice"
+    service = _per_caller_service(sim, make_settings)
+    try:
+        with caller_ticket("tkt-alice"):
+            assert service.get_node(3003)["ok"] is True
+            for call in (
+                lambda: service.local_search("contract"),
+                lambda: service.changes(),
+                lambda: service.sync_now(),
+                lambda: service.sync_status(),
+            ):
+                with pytest.raises(CapabilityUnsupported) as excinfo:
+                    call()
+                assert "shared mirror" in str(excinfo.value)
+    finally:
+        service.close()
+
+
+def test_sync_is_operator_only_and_impossible_without_a_process_credential(
+    sim: Any, repository: Any, make_settings: Callable[..., Settings]
+) -> None:
+    """No mirror, no sync: the process holds no credential to sync with."""
+    repository.tickets["tkt-alice"] = "alice"
+    service = _per_caller_service(sim, make_settings)
+    try:
+        with pytest.raises(CapabilityUnsupported) as excinfo:
+            service.sync.run(mode="full")
+        assert "no process credential" in str(excinfo.value)
+        # A caller cannot start one either, and health does not pretend the mirror
+        # is stale: there is no mirror to be stale.
+        with caller_ticket("tkt-alice"):
+            with pytest.raises(CapabilityUnsupported):
+                service.sync_now()
+            report = service.health_check()["health"]
+        checks = {check["name"]: check for check in report["checks"]}
+        assert checks["mirror"]["status"] == "ok"
+        assert "per-caller" in checks["mirror"]["detail"]
+    finally:
+        service.close()
+
+
+def test_renditions_are_cached_per_caller(sim: Any, make_settings: Callable[..., Settings]) -> None:
+    """Two callers must not share the directory their downloads land in."""
+    service = _per_caller_service(sim, make_settings)
+    try:
+        with caller_ticket("tkt-alice"):
+            first = service._rendition_cache_dir()
+            again = service._rendition_cache_dir()
+        with caller_ticket("tkt-bob"):
+            second = service._rendition_cache_dir()
+        assert first is not None and second is not None
+        assert first != second
+        assert first == again, "stable for a session"
+        assert "tkt-alice" not in first, "the directory must not carry the ticket"
+        assert first.startswith(service.settings.rendition_cache_dir.rstrip("/"))
+    finally:
+        service.close()

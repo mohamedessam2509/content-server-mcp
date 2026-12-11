@@ -21,9 +21,16 @@ from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
+from .caller import caller_cache_namespace, current_caller_ticket
 from .client import ContentServerClient
 from .config import Identity, Settings
-from .errors import ConnectorError, PermissionDenied, RenditionMissing
+from .errors import (
+    CallerIdentityRequired,
+    CapabilityUnsupported,
+    ConnectorError,
+    PermissionDenied,
+    RenditionMissing,
+)
 from .health import HealthService
 from .models import ChangeRecord, Node, NodeVersion
 from .permissions import SEE, SEE_CONTENTS, PermissionMirror, acl_age_seconds
@@ -98,6 +105,48 @@ class ConnectorService:
 
     def close(self) -> None:
         self.store.close()
+
+    # ---- caller identity ----------------------------------------------
+
+    def _require_caller(self) -> None:
+        """Refuse a call from a request that supplied no caller identity.
+
+        In per-caller mode every tool - including the ones that never touch the
+        upstream API, like the local mirror and the health report - has to establish
+        who is calling first. Otherwise a request with no ticket at all still gets
+        answers about the repository, which is the shared identity this mode exists
+        to remove.
+        """
+        if not self.settings.per_caller_identity:
+            return
+        if current_caller_ticket():
+            return
+        raise CallerIdentityRequired(
+            "per-caller identity is on and this request carried no Content Server ticket",
+            hint=(
+                f"Send the caller's own ticket in the {self.settings.ticket_header} header on "
+                "every MCP request, including reads that answer from the mirror."
+            ),
+        )
+
+    def _cached_surface(self, tool: str) -> None:
+        """Refuse a tool that answers from the process's shared mirror.
+
+        In per-caller mode the mirror is one shared snapshot written by the process
+        account: its rows, its ACLs and its tombstones say nothing about what this
+        caller may see, and a sync pass run with the caller's restricted visibility
+        would rewrite metadata, cursors and deletion candidates for everybody. So the
+        cached surfaces are refused rather than reauthorized, and the live tools are
+        the way to ask.
+        """
+        if not self.settings.per_caller_identity:
+            return
+        raise CapabilityUnsupported(
+            tool,
+            f"{tool} answers from the connector's shared mirror, which per-caller identity "
+            "cannot scope to one caller; use cs_search / cs_get_node / cs_list_children, "
+            "which ask Content Server as the caller",
+        )
 
     # ---- permission gate ----------------------------------------------
 
@@ -310,6 +359,7 @@ class ConnectorService:
         limit: int = 25,
         page: int = 1,
     ) -> dict[str, Any]:
+        self._require_caller()
         result = self.client.search(
             query=query, where=where, parent_id=parent_id, limit=limit, page=page
         )
@@ -331,11 +381,13 @@ class ConnectorService:
         return payload
 
     def get_node(self, node_id: int) -> dict[str, Any]:
+        self._require_caller()
         self._gate(node_id)
         node = self.client.get_node(node_id)
         return {"ok": True, "node": node.to_dict()}
 
     def list_children(self, node_id: int, *, page: int = 1, limit: int = 100) -> dict[str, Any]:
+        self._require_caller()
         self._gate(node_id)
         result = self.client.list_children(node_id, page=page, limit=limit)
         nodes = self._filter(result.nodes)
@@ -351,6 +403,7 @@ class ConnectorService:
         }
 
     def list_versions(self, node_id: int) -> dict[str, Any]:
+        self._require_caller()
         self._gate(node_id)
         versions = self.client.list_versions(node_id)
         return {
@@ -361,6 +414,7 @@ class ConnectorService:
         }
 
     def list_renditions(self, node_id: int, *, version: int | None = None) -> dict[str, Any]:
+        self._require_caller()
         self._gate(node_id, require=SEE_CONTENTS)
         resolved = self._resolve_version(node_id, version)
         renditions = self.client.list_renditions(node_id, resolved)
@@ -388,13 +442,17 @@ class ConnectorService:
           returns is used and reported back with ``rendition_type_source``.
           Nothing here defaults to ``"pdf"``.
         """
+        self._require_caller()
         self._gate(node_id, require=SEE_CONTENTS)
         resolved = self._resolve_version(node_id, version)
         from_list = not rendition_type
         if not rendition_type:
             rendition_type = self._first_rendition_type(node_id, resolved)
         file = self.client.download_rendition(
-            node_id, rendition_type=rendition_type, version_number=resolved
+            node_id,
+            rendition_type=rendition_type,
+            version_number=resolved,
+            cache_dir=self._rendition_cache_dir(),
         )
         payload: dict[str, Any] = {"ok": True, "rendition": file.to_dict()}
         if from_list:
@@ -423,6 +481,7 @@ class ConnectorService:
           falling back to it when the read fails would be worse: a failed read is
           not evidence that the old grants still stand.
         """
+        self._require_caller()
         self._gate(node_id)
         raw_allowed = self.settings.expose_raw_acl and (
             not self.mirror.enabled or self._holds(node_id, SEE_CONTENTS)
@@ -502,6 +561,7 @@ class ConnectorService:
         return True
 
     def whoami(self) -> dict[str, Any]:
+        self._require_caller()
         resolved: dict[str, Any] | None = None
         upstream_error: dict[str, Any] | None = None
         try:
@@ -526,21 +586,32 @@ class ConnectorService:
         branched on it would treat a stale answer as a current one. It is now true
         only when every check passed.
         """
+        self._require_caller()
         report = self.health.check(deep=deep)
         return {"ok": report["status"] == "ok", "health": report}
 
     def readiness(self) -> dict[str, Any]:
         """Readiness, which is not liveness: can this connector be trusted now?"""
+        self._require_caller()
         return self.health.readiness()
 
     def sync_status(self) -> dict[str, Any]:
+        self._require_caller()
+        self._cached_surface("cs_sync_status")
         return {"ok": True, "sync": self.sync.status()}
 
     def sync_now(self, *, mode: str = "incremental", max_seconds: float = 60.0) -> dict[str, Any]:
+        self._require_caller()
+        # Sync is operator-only: it writes the shared mirror, the cursor and the
+        # deletion candidates, and a caller's restricted view must not be allowed to
+        # decide any of that. The CLI's `sync` subcommand is the operator's route.
+        self._cached_surface("cs_sync_now")
         stats = self.sync.run(mode=mode, deadline_seconds=max_seconds)
         return {"ok": True, "pass": stats.to_dict(), "sync": self.sync.status()}
 
     def local_search(self, query: str, *, limit: int = 25) -> dict[str, Any]:
+        self._require_caller()
+        self._cached_surface("cs_local_search")
         rows = self.store.local_search(query, limit=limit)
         visible: list[dict[str, Any]] = []
         for row in rows:
@@ -586,6 +657,8 @@ class ConnectorService:
         as ``removed``, without the mirror's ``source``, so it cannot be used to
         probe for documents outside the caller's view.
         """
+        self._require_caller()
+        self._cached_surface("cs_changes")
         records = self.store.changes_since(since_seq, limit=limit)
         visible = [record for record in records if self._change_visible(record)]
         last_scanned = records[-1].seq if records else since_seq
@@ -627,6 +700,7 @@ class ConnectorService:
         administration guide names; unlisted codes keep the integer and get no
         label (see :mod:`content_server_mcp.audit_labels`).
         """
+        self._require_caller()
         self._gate(node_id)
         events = self.client.audit_events(node_id, since=since, until=until, limit=limit)
         payload: dict[str, Any] = {
@@ -643,6 +717,21 @@ class ConnectorService:
         return payload
 
     # ---- helpers ------------------------------------------------------
+
+    def _rendition_cache_dir(self) -> str | None:
+        """Where a rendition may land: a per-caller directory in per-caller mode.
+
+        The cache is a directory on the server, and in per-caller mode two callers
+        must not share it: a file one caller was allowed to fetch would otherwise sit
+        at a path the next caller's fetch overwrites or reads. The directory is named
+        from a hash of the caller's ticket, so it is stable for a session and holds
+        no secret.
+        """
+        namespace = caller_cache_namespace()
+        if namespace is None:
+            return None
+        base = self.settings.rendition_cache_dir.rstrip("/") or "."
+        return f"{base}/{namespace}"
 
     def _first_rendition_type(self, node_id: int, version: int) -> str:
         """The first ``rendition_type`` the rendition list reports for a version."""
