@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "content-server-sim": {
+      "command": "content-server-mcp",
+      "args": ["serve", "--transport", "stdio"],
+      "env": {
+        "CSM_BASE_URL": "http://127.0.0.1:8080/otcs/cs.exe",
+        "CSM_AUTH_MODE": "ticket",
+        "CSM_USERNAME": "admin",
+        "CSM_PASSWORD": "sim-password",
+        "CSM_DB_PATH": "/tmp/csm-sim.db",
+        "CSM_SYNC_ROOTS": "2000",
+        "CSM_PERMISSION_MODE": "mirror",
+        "CSM_IDENTITY_USER": "bob",
+        "CSM_IDENTITY_GROUPS": "Engineering"
+      }
+    }
+  }
+}

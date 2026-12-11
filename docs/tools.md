@@ -1,0 +1,137 @@
+# Tool reference
+
+Every tool returns a dict. Failures are values, not protocol errors:
+
+```json
+{"ok": false,
+ "error": {"code": "permission_denied",
+           "message": "connector policy denied see: identity bob does not hold 'see'",
+           "hint": "The mirrored permissions for the acting identity do not allow this. This is the connector's decision, not Content Server's.",
+           "retryable": false}}
+```
+
+Error codes: `config_error`, `protocol_error`, `not_found`, `upstream_forbidden`,
+`upstream_auth_failed`, `upstream_unavailable`, `upstream_timeout`,
+`rate_limited`, `permission_denied`, `identity_unresolved`, `sync_busy`,
+`capability_unsupported`, `read_only_violation`.
+
+---
+
+## `cs_search`
+
+Live search against Content Server.
+
+| Argument | Type | Notes |
+| --- | --- | --- |
+| `query` | string | full-text query, uses the server's own index |
+| `where` | string | Content Server search syntax, e.g. `{OTName:contract*}` or `{OTModifiedDate:2026-01-01..}` |
+| `parent_id` | int | scope to a container (sent as `regions={OTDataID:<id>}`) |
+| `limit` | int | default 25, capped by `CSM_MAX_SEARCH_LIMIT` |
+| `page` | int | 1-based |
+
+Returns `nodes[]`, `page`, `limit`, `total`, `has_more`, `next_page`, `source:
+"upstream"`, and in mirror mode `filtered_out`.
+
+## `cs_local_search`
+
+Search the metadata mirror. `query` may be empty, which lists what is mirrored.
+
+Returns `nodes[]`, `count`, `source: "mirror"`, `mirror_lag_seconds`. Fast, and
+works while Content Server is unreachable - but only as fresh as the last sync,
+which is why the lag is in the answer.
+
+## `cs_get_node`
+
+`node_id` → `node` with `id`, `name`, `type`, `subtype`, `parent_id`, `mime_type`,
+`size`, `modified_at`, `created_at`, `owner`, `description`, `version_count`,
+`container`.
+
+## `cs_list_children`
+
+`node_id`, `page`, `limit` → `children[]` plus paging fields and `parent_id`.
+
+## `cs_list_versions`
+
+`node_id` → `versions[]` (oldest first) with `version_number`, `name`,
+`description`, `created_at`, `created_by`, `size`, `mime_type`,
+`rendition_types[]`; plus `latest`.
+
+## `cs_list_renditions`
+
+`node_id`, optional `version` (latest when omitted) → `version` and
+`renditions[]` with `rendition_type`, `mime_type`, `size`, `created_at`.
+
+Requires `see_contents` in mirror mode.
+
+## `cs_fetch_rendition`
+
+`node_id`, `rendition_type` (e.g. `pdf`, `thumb`), optional `version`.
+
+Downloads to `CSM_RENDITION_CACHE_DIR` and returns `path`, `mime_type`, `bytes`,
+`sha256`. Refuses a body above `CSM_RENDITION_MAX_BYTES` and a mime type outside
+`CSM_RENDITION_MIME_ALLOWLIST` with `capability_unsupported` - a cap that is
+enforced mid-stream, so a lying `Content-Length` does not help.
+
+## `cs_permissions`
+
+`node_id` → the ACL entries the connector holds (`entries[]`, `source`,
+`acl_synced_at`) and, in mirror mode, `effective_rights` for the acting identity.
+In passthrough mode `effective_rights` is `null` with a note, because upstream
+decides and a local guess would be misleading.
+
+## `cs_audit`
+
+`node_id`, `since`, `until` (ISO timestamps), `limit` → `events[]` with
+`event_type`, `occurred_at`, `user`, `version_number`. `capability_unsupported`
+when auditing is off.
+
+## `cs_changes`
+
+`since_seq`, `limit` → `changes[]` (`seq`, `node_id`, `kind` = `added` |
+`updated` | `deleted`, `at`, `source`), `count`, `last_seq`. Poll with the
+`last_seq` from the previous answer.
+
+## `cs_sync_status`
+
+`mirror` counts (`nodes`, `live`, `deleted`, `containers`), `cursor`,
+`cursor_age_seconds`, `last_ok_at`, `lag_seconds`, `last_full_at`, `last_error`,
+`failed_passes`, `last_pass`, `running`, `strategy`, `change_seq`.
+
+## `cs_sync_now`
+
+`mode` (`incremental` | `full`), `max_seconds` (default 60) → `pass` (the stats
+above plus `complete` and `errors`) and the refreshed `sync` status.
+
+An incomplete pass is still `ok: true` at the tool level: the pass ran, and what
+it could not do is in `pass.errors`. `sync_busy` is the one error, when another
+pass holds the lock.
+
+## `cs_health`
+
+`deep` (bool) adds one extra upstream round trip.
+
+```json
+{"status": "ok", "exit_code": 0, "connector_version": "0.1.0",
+ "checks": [{"name": "upstream", "status": "ok", "detail": "read node 2000 (Enterprise)", "latency_ms": 3.1},
+            {"name": "auth", "status": "ok", "detail": "ticket authentication accepted"},
+            {"name": "sync_lag", "status": "ok", "detail": "mirror is 0s stale"},
+            {"name": "mirror", "status": "ok", "detail": "mirror holds 14 live nodes (0 tombstones)"},
+            {"name": "upstream_errors", "status": "ok", "detail": "0 failures in 9 upstream requests"}],
+ "connector": {"base_url": "...", "auth_mode": "ticket", "permission_mode": "passthrough",
+               "identity": {"user": null, "groups": []}, "read_only": true},
+ "sync": {...}, "transport": {...}}
+```
+
+## `cs_whoami`
+
+Configured identity, upstream identity (when `/api/v2/me` exists), `auth_mode`,
+`permission_mode`, `base_url`, and `upstream_error` when identity resolution
+failed.
+
+## Resources
+
+| URI | Content |
+| --- | --- |
+| `cs://health` | the same report as `cs_health`, pretty-printed JSON |
+| `cs://sync/state` | `cs_sync_status` payload |
+| `cs://identity` | `cs_whoami` payload |

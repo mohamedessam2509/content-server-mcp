@@ -1,0 +1,39 @@
+# Local demo: the built-in simulator plus the connector over streamable HTTP.
+#
+#   docker compose up --build
+#   curl -s http://localhost:8765/mcp -H 'content-type: application/json' \
+#     -H 'accept: application/json, text/event-stream' \
+#     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+#
+# For a real deployment drop the `simulator` service and point CSM_BASE_URL at
+# your Content Server. Credentials belong in a secret store, not in this file.
+services:
+  simulator:
+    build: .
+    entrypoint: ["python", "-m", "content_server_mcp.simulator"]
+    command: ["--host", "0.0.0.0", "--port", "8080"]
+    ports:
+      - "8080:8080"
+
+  connector:
+    build: .
+    command: ["serve", "--transport", "streamable-http"]
+    environment:
+      CSM_BASE_URL: http://simulator:8080/otcs/cs.exe
+      CSM_AUTH_MODE: ticket
+      CSM_USERNAME: admin
+      CSM_PASSWORD: sim-password
+      CSM_SYNC_ROOTS: "2000"
+      CSM_PERMISSION_MODE: passthrough
+      CSM_LOG_LEVEL: INFO
+      CSM_DB_PATH: /data/mirror.db
+      CSM_RENDITION_CACHE_DIR: /data/renditions
+    ports:
+      - "8765:8000"
+    volumes:
+      - connector-data:/data
+    depends_on:
+      - simulator
+
+volumes:
+  connector-data:

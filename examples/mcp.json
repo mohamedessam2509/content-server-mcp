@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "content-server": {
+      "command": "content-server-mcp",
+      "args": ["serve", "--transport", "stdio"],
+      "env": {
+        "CSM_BASE_URL": "https://cs.example.com/otcs/cs.exe",
+        "CSM_AUTH_MODE": "ticket",
+        "CSM_USERNAME": "svc_mcp",
+        "CSM_PASSWORD": "set-me-in-a-secret-store",
+        "CSM_DB_PATH": "/var/lib/content-server-mcp/mirror.db",
+        "CSM_RENDITION_CACHE_DIR": "/var/lib/content-server-mcp/renditions",
+        "CSM_SYNC_ROOTS": "2000",
+        "CSM_PERMISSION_MODE": "passthrough",
+        "CSM_LOG_LEVEL": "INFO"
+      }
+    }
+  }
+}

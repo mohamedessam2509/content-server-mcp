@@ -1,0 +1,336 @@
+# content-server-mcp
+
+A read-only [MCP](https://modelcontextprotocol.io) connector for **OpenText Content Server**.
+
+It exposes search, metadata, version history, renditions, permissions and a
+change feed to an agent client (Claude Code, Claude Desktop, Codex, anything
+speaking MCP), enforces the repository's ACLs instead of ignoring them, keeps a
+metadata mirror so the agent can answer "what do we have" without hammering
+Content Server, and reports its own health so an agent can tell *"the repository
+has nothing on this"* from *"I am broken"*.
+
+```
+      MCP client (agent)
+             │  tools/call
+   ┌─────────▼──────────────────────────────────────────┐
+   │  server.py      MCP tools + resources              │
+   │  service.py     permission gate on every node      │
+   │  client.py      Content Server REST (v1 + v2)      │
+   │  sync.py        delta + walk + tombstones          │
+   │  store.py       SQLite mirror (metadata + ACLs)    │
+   │  health.py      upstream / auth / lag / errors     │
+   └─────────┬──────────────────────────┬───────────────┘
+             │ HTTPS                    │ SQLite
+   ┌─────────▼─────────┐      ┌─────────▼──────────┐
+   │ OpenText Content  │      │ mirror.db          │
+   │ Server REST API   │      │ nodes, ACLs, FTS,  │
+   │ /api/v1, /api/v2  │      │ change log         │
+   └───────────────────┘      └────────────────────┘
+```
+
+Status: **alpha**. It has never been run against a live Content Server by its
+author - see [Honest limits](#honest-limits). Everything it claims is exercised
+against a built-in simulator, which implements the same REST subset with real
+ACL evaluation, pagination and injected faults.
+
+---
+
+## Why this exists
+
+The "company brain over the weekend" wave of 2025-26 produced a lot of RAG demos
+and very few connectors. The demo part is easy: index every document, embed it,
+answer questions. The part that gets a records repository into trouble is the
+rest of it:
+
+- **permissions** - not every user should see every document, and an embedding
+  index is a second copy of the data that nobody's ACL protects;
+- **freshness** - documents change, versions accumulate, and a stale index
+  confidently quotes the superseded policy;
+- **deletions** - a deleted document that stays in the index is a compliance
+  problem, not a cache miss;
+- **health** - an empty answer must not be indistinguishable from a broken
+  connector.
+
+This project is an attempt at those four things done properly, for one specific
+ECM platform, with the read-only scope that makes it safe to put in front of an
+agent today.
+
+## What it does
+
+| Tool | What it answers |
+| --- | --- |
+| `cs_search` | live search: full text (`query`) and/or Content Server syntax (`where`), scoped to a folder |
+| `cs_local_search` | the same question against the local mirror, with `mirror_lag_seconds` attached |
+| `cs_get_node` | metadata for one node |
+| `cs_list_children` | paged children of a container |
+| `cs_list_versions` | version history, oldest first, plus the latest version number |
+| `cs_list_renditions` | available renditions (pdf, thumb, ...) for a version |
+| `cs_fetch_rendition` | download one rendition to the cache: path, mime type, size, sha256 |
+| `cs_permissions` | the ACL entries the connector holds and (in mirror mode) the identity's effective rights |
+| `cs_audit` | audit trail for a node (when auditing is enabled) |
+| `cs_changes` | the mirror's change log: `added` / `updated` / `deleted` since a sequence number |
+| `cs_sync_status` | node counts, cursor age, lag, last pass, last error |
+| `cs_sync_now` | run one bounded sync pass |
+| `cs_health` | upstream, auth, lag, mirror, error rate, and an overall `ok`/`degraded`/`down` |
+| `cs_whoami` | which identity and permission mode the connector is acting with |
+
+Plus three resources: `cs://health`, `cs://sync/state`, `cs://identity`.
+
+Every tool returns `{"ok": true, ...}` or `{"ok": false, "error": {"code",
+"message", "hint", "retryable"}}`. An agent can branch on `code`
+(`not_found`, `permission_denied`, `upstream_forbidden`, `rate_limited`,
+`upstream_unavailable`, `capability_unsupported`, ...) instead of parsing prose.
+
+## Try it in two minutes
+
+No Content Server needed - a simulator is built in.
+
+```bash
+git clone https://github.com/mohamedessam2509/content-server-mcp
+cd content-server-mcp
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+
+# terminal 1: a fake Content Server with ACLs, versions, renditions and audit
+python -m content_server_mcp.simulator --port 8080
+
+# terminal 2
+export CSM_BASE_URL=http://127.0.0.1:8080/otcs/cs.exe
+export CSM_USERNAME=admin CSM_PASSWORD=sim-password
+export CSM_DB_PATH=/tmp/mirror.db CSM_SYNC_ROOTS=2000
+
+content-server-mcp sync --mode full      # walk the tree into the mirror
+content-server-mcp health                # exit code 0 = ok, 1 = degraded, 2 = down
+content-server-mcp search retention      # live search
+content-server-mcp search retention --local   # mirror search
+```
+
+Real output from that run:
+
+```json
+{
+  "status": "ok",
+  "exit_code": 0,
+  "connector_version": "0.1.0",
+  "checks": [
+    {"name": "upstream", "status": "ok", "detail": "read node 2000 (Enterprise)"},
+    {"name": "auth", "status": "ok", "detail": "ticket authentication accepted"},
+    {"name": "sync_lag", "status": "ok", "detail": "mirror is 0s stale"},
+    {"name": "mirror", "status": "ok", "detail": "mirror holds 14 live nodes (0 tombstones)"},
+    {"name": "upstream_errors", "status": "ok", "detail": "0 failures in 9 upstream requests"}
+  ]
+}
+```
+
+## Wiring it into an MCP client
+
+`.mcp.json` (Claude Code) or the equivalent block in Claude Desktop's config:
+
+```json
+{
+  "mcpServers": {
+    "content-server": {
+      "command": "content-server-mcp",
+      "args": ["serve", "--transport", "stdio"],
+      "env": {
+        "CSM_BASE_URL": "https://cs.example.com/otcs/cs.exe",
+        "CSM_AUTH_MODE": "ticket",
+        "CSM_USERNAME": "svc_mcp",
+        "CSM_PASSWORD": "${CONTENT_SERVER_PASSWORD}",
+        "CSM_DB_PATH": "/var/lib/content-server-mcp/mirror.db",
+        "CSM_SYNC_ROOTS": "2000",
+        "CSM_PERMISSION_MODE": "passthrough"
+      }
+    }
+  }
+}
+```
+
+Docker, over streamable HTTP (see `docker-compose.yml` for a simulator-backed
+demo):
+
+```bash
+docker build -t content-server-mcp .
+docker run --rm -i -e CSM_BASE_URL=... -e CSM_USERNAME=... -e CSM_PASSWORD=... \
+  content-server-mcp serve --transport stdio
+```
+
+Python 3.10+. One runtime dependency: the official `mcp` SDK.
+
+## Configuration
+
+Everything is environment variables with a `CSM_` prefix; `.env.example`
+documents all of them. The ones that change behaviour:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CSM_BASE_URL` | - | Content Server URL **before** `/api`, e.g. `https://host/otcs/cs.exe` |
+| `CSM_AUTH_MODE` | `ticket` | `ticket`, `basic`, `bearer` (OTDS OAuth2 or static), `otds_ticket` |
+| `CSM_PERMISSION_MODE` | `passthrough` | `passthrough` or `mirror` - see below |
+| `CSM_IDENTITY_USER` / `CSM_IDENTITY_GROUPS` | - | whose ACLs to enforce in mirror mode |
+| `CSM_SYNC_ROOTS` | `2000` | container node ids to mirror |
+| `CSM_SYNC_STRATEGY` | `search` | `search` (delta + targeted deletion check) or `full` (always walk) |
+| `CSM_SYNC_INTERVAL_SECONDS` | `900` | how often the daemon syncs, if you run one |
+| `CSM_SYNC_LAG_WARN_SECONDS` / `..._FAIL_SECONDS` | `1800` / `21600` | when health turns `degraded` / `down` |
+| `CSM_RENDITION_MAX_BYTES` | 32 MiB | hard cap on a rendition download |
+| `CSM_RENDITION_MIME_ALLOWLIST` | pdf, png, jpeg, text | rendition types the connector will hand to an agent |
+
+`content-server-mcp doctor` prints the effective config with every secret
+replaced by `<set>`, then checks connectivity and identity.
+
+## Permissions: two honest modes
+
+An MCP client holds **one** credential, but Content Server holds per-object ACLs
+for **many** identities. There are two defensible answers and this connector
+supports both rather than pretending there is one.
+
+**`passthrough` (default).** The connector acts as the identity whose
+credentials it holds. Content Server enforces every ACL on every call. The
+connector cannot leak what that identity cannot read, because it never sees it.
+
+**`mirror`.** One service credential, and the ACLs of a *named* identity
+(`CSM_IDENTITY_USER`) enforced locally, so a single connector can serve an agent
+that must see exactly what "alice" sees. This is the mode that makes a shared
+connector usable and the mode that can be wrong, so it is fail-closed:
+
+- no resolved identity, no mirror - it refuses to start;
+- a missing ACL entry is a **deny**, never an allow;
+- `see` is required to know a node exists, `see_contents` to read a rendition;
+- an ACL older than the freshness bound is treated as unknown and **denied**;
+- in search results, nodes the identity cannot see are dropped silently and
+  counted in `filtered_out`.
+
+Its real limit: local enforcement is only as fresh as the last sync, and a
+service credential can read everything, so a bug in this layer is a disclosure.
+Details, including how group ACLs are resolved (and why they are *not* borrowed
+from the service account), are in [docs/permissions.md](docs/permissions.md).
+
+## Sync, freshness and deletions
+
+The hard part of mirroring is not reading nodes, it is knowing what stopped
+existing: search returns what exists, so a delta query can never report a
+deletion, and per-node audit is expensive and usually switched off.
+
+Three mechanisms, in increasing cost ([docs/sync.md](docs/sync.md)):
+
+1. **Delta** every pass: `where={OTModifiedDate:<since>..}`. The cursor is the
+   *start time of the pass*, never the newest timestamp seen, so a node modified
+   during the pass is re-read next time. Re-reading a few nodes is cheap;
+   missing one is not.
+2. **Targeted deletion check**: Content Server bumps a container's modify date
+   when a child is added or removed, so every container touched by the delta is
+   re-listed once and vanished children are tombstoned. Bounded by changed
+   containers, not by tree size.
+3. **Full walk** on demand or on a schedule, as the backstop for deployments
+   where (2) does not hold.
+
+The rule that matters more than any of them: **a tombstone is only ever written
+by a walk that completed.** A pass that hits its page budget, its deadline or an
+upstream error skips deletions and records itself incomplete. A half-finished
+walk that deleted "missing" nodes would quietly empty an agent's view of the
+repository, which is worse than a stale entry. There is a test for exactly that
+scenario (`tests/test_sync.py::test_deletions_are_skipped_when_the_walk_does_not_complete`).
+
+Agents can follow changes cheaply with `cs_changes` and the `last_seq` from the
+previous answer.
+
+## Health
+
+`cs_health` (or `content-server-mcp health`, exit code 0/1/2) answers "can this
+connector be trusted right now", with each check judged independently:
+
+| Check | `down` when |
+| --- | --- |
+| `upstream` | Content Server does not answer a node read |
+| `auth` | the credential is rejected, or the identity cannot be resolved |
+| `sync_lag` | the mirror is older than `CSM_SYNC_LAG_FAIL_SECONDS` |
+| `mirror` | the mirror is empty, or the last pass did not complete |
+| `upstream_errors` | more than half of recent upstream requests failed |
+
+`degraded` means "answers may be stale"; `down` means "do not trust a negative
+answer from this connector". The MCP server's `instructions` tell the agent to
+check health before telling anyone the repository has nothing on a topic.
+
+## The REST surface it uses
+
+Every path lives in `content_server_mcp/endpoints.py`, once, because the REST
+surface differs between Content Server releases and one deployment may sit
+behind a different `otcs` context path.
+
+| Purpose | Call | Source |
+| --- | --- | --- |
+| ticket login | `POST /api/v1/auth` (form `username`, `password`) → `{"ticket": ...}`, then header `OTCSTicket` | public REST API examples |
+| identity | `GET /api/v2/me` (not on every release; falls back to `CSM_IDENTITY_USER`) | - |
+| node | `GET /api/v2/nodes/{id}?fields=properties[&fields=permissions]` | OpenText REST API v2 |
+| children | `GET /api/v2/nodes/{id}/nodes?page=&limit=&fields=properties` | OpenText REST API v2 |
+| versions | `GET /api/v2/nodes/{id}/versions` | OpenText REST API v2 |
+| renditions | `GET /api/v2/nodes/{id}/versions/{n}/renditions[/content?rendition_type=]` | Postman collection of the same API |
+| search | `POST /api/v2/search` (form `query`, `where`, `regions`, `page`, `limit`) | OpenText forums + Postman collection |
+| audit | `GET /api/v2/nodes/{id}/audit?where_audit_date_start=...` | OpenText REST API v2 |
+| OTDS ticket | `POST /otdsws/v1/authentication/credentials` | public REST API examples |
+| OTDS token | `POST /otdsws/oauth2/token` (client credentials) | public REST API examples |
+
+The client normalises the envelope shapes that vary between releases
+(`results.data`, `results.collection`, flat objects) and treats anything it
+cannot read as a `protocol_error` with the URL attached - never as "no results".
+
+## Honest limits
+
+Written down because a connector that hides these is worse than one that has
+them.
+
+1. **No live instance was used.** Every endpoint above follows the published
+   REST API and public examples, but this code has only ever been exercised
+   against the built-in simulator. Endpoint shapes, the `where` syntax and the
+   search `regions` scoping are the most likely places to need adjustment on
+   your release. [docs/live-instance-checklist.md](docs/live-instance-checklist.md)
+   is the ordered list of things to verify first - each one is a single
+   `curl` and a one-line config or code change.
+2. **`/api/v2/me` is not on every release.** When it is missing, the connector
+   reports `capability_unsupported` and mirror mode needs `CSM_IDENTITY_USER`
+   (plus `CSM_IDENTITY_GROUPS` if you rely on group ACLs). It will not guess an
+   identity.
+3. **Read-only.** No upload, move, delete or re-permission. Deliberate: an agent
+   that can write to a records repository needs a different authority model.
+4. **Metadata, not content, in the mirror.** The mirror holds names, properties
+   and ACLs. It does not index document text, so `cs_local_search` searches
+   metadata; full-text questions go through `cs_search` and Content Server's own
+   index.
+5. **One Content Server per process.** No multi-repository routing yet.
+6. **Documentum is a designed extension point, not an implementation.** The
+   `Source` boundary and the mapping problems are written up in
+   [docs/documentum.md](docs/documentum.md); shipping a half-working second
+   backend would be worse than shipping one that works.
+7. **Sync is single-writer.** One pass at a time per process; a second pass gets
+   `sync_busy` rather than corrupting the cursor.
+
+## Tests
+
+```bash
+python -m pytest -q                       # 153 tests, ~45s
+python -m pytest -q -m "not slow"         # skip the subprocess test
+python -m pytest -q --cov=content_server_mcp --cov-report=term-missing
+```
+
+The suite runs the real code against the real simulator: real pagination, real
+ACL evaluation, real 429/503 faults, real auth flows (including a fake OTDS), and
+one end-to-end test that launches the console script and speaks JSON-RPC over
+stdio the way an MCP client does.
+
+CI (`.github/workflows/ci.yml`) runs ruff, mypy, pytest on 3.10/3.11/3.12 with an
+85% coverage floor, a CLI end-to-end job against the simulator, and a Docker
+build that also checks the image does not run as root.
+
+## Roadmap
+
+- [ ] Verify against a real Content Server and correct the endpoint map (issue
+      tracker, `good first issue` for anyone with a dev instance)
+- [ ] Documentum backend behind the same `Source` boundary
+- [ ] Optional text extraction of renditions into the mirror, so local search can
+      cover content as well as metadata
+- [ ] Published image and PyPI release
+- [ ] Write tools behind an explicit, separate opt-in (see SECURITY.md)
+
+## License
+
+MIT - see [LICENSE](LICENSE).
