@@ -152,8 +152,26 @@ def test_an_unverified_deletion_candidate_keeps_the_pass_unfinished(
 # --- a pass that runs out of budget leaves something to resume ------------
 
 
-def test_a_pass_over_its_page_budget_persists_a_continuation(service: Any, repository: Any) -> None:
+def test_a_pass_over_its_page_budget_persists_a_continuation(
+    service: Any, repository: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Without a record the next pass redoes the same pages and never finishes."""
+    # A clock that can be pushed forward, so the resumed pass cannot share a timestamp
+    # with the window it resumes: with both in the same second, an assertion about the
+    # cursor could not tell the two apart.
+    import content_server_mcp.sync as sync_module
+
+    offset = {"seconds": 0.0}
+    real_now = sync_module.utc_now
+
+    def shifted() -> str:
+        from datetime import datetime, timedelta
+
+        moment = datetime.fromisoformat(real_now()) + timedelta(seconds=offset["seconds"])
+        return moment.isoformat(timespec="seconds")
+
+    monkeypatch.setattr(sync_module, "utc_now", shifted)
+
     service.sync.run(mode="full")
     for node_id in (3001, 3002, 3003, 3004):
         repository.touch(node_id)
@@ -174,6 +192,7 @@ def test_a_pass_over_its_page_budget_persists_a_continuation(service: Any, repos
 
     # The next pass resumes the same window instead of starting it again, and the
     # record goes when the window is finished.
+    offset["seconds"] = 3600
     service.sync.settings = dataclasses.replace(
         service.sync.settings, sync_max_pages_per_pass=500, sync_page_size=100
     )
@@ -181,6 +200,10 @@ def test_a_pass_over_its_page_budget_persists_a_continuation(service: Any, repos
     assert resumed.window == stats.window, "the stored window is the one that resumes"
     assert resumed.complete is True
     assert service.sync.continuation() is None
+    # The cursor is the end of the window that finished, not the start of the pass that
+    # finished it: the hour between the two was never searched, so it is not done.
+    assert resumed.started_at != continuation["window"]["until"]
+    assert service.store.get_state("search_cursor") == continuation["window"]["until"]
 
 
 def test_a_full_walk_that_runs_out_of_budget_is_still_owed(

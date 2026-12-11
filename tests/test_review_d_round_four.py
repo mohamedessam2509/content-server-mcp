@@ -196,3 +196,103 @@ def test_deep_health_is_degraded_when_the_version_history_is_incomplete(
     assert deep["status"] == "degraded"
     assert deep["data"]["complete"] is False
     assert reason in deep["detail"], "the operator keeps the reason"
+
+
+# --- the test gaps the third pass named ----------------------------------------
+# 1. The page-budget test now asserts the final cursor against the window's end (in
+#    tests/test_review_c_sync_correctness.py). The two below are the other two.
+
+
+def test_a_full_walk_makes_progress_under_the_same_budget(
+    sim: Any, repository: Any, make_settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retrying without the deadline proved nothing; the same budget must progress."""
+    from content_server_mcp.service import ConnectorService
+
+    service = ConnectorService.from_settings(
+        make_settings(sim.base_url, CSM_SYNC_ROOTS="2001,2002", CSM_SYNC_PAGE_SIZE="1")
+    )
+    try:
+        clock = {"t": 0.0}
+        monkeypatch.setattr(service.sync, "_monotonic", lambda: clock["t"])
+        real_children = service.client.list_children
+
+        def metered(node_id: int, **kwargs: Any) -> Any:
+            # Each upstream page costs a second, so the deadline binds on work done
+            # rather than on where in the loop the pass happens to be.
+            clock["t"] += 1.0
+            return real_children(node_id, **kwargs)
+
+        monkeypatch.setattr(service.client, "list_children", metered)
+
+        first = service.sync.run(mode="full", deadline_seconds=3.5)
+        assert first.complete is False
+        continuation = service.sync.continuation()
+        assert continuation is not None and continuation["kind"] == "full"
+        assert continuation["roots_done"] == [2001]
+        assert 2002 not in continuation["roots_done"]
+
+        # Same budget. Without resumption this pass spends it on 2001 again and never
+        # reaches 2002; with it, the walk continues at the root it never reached.
+        clock["t"] = 0.0
+        resumed = service.sync.run(mode="incremental", deadline_seconds=3.5)
+        assert resumed.mode == "full", "the owed walk runs instead of a delta"
+        assert resumed.complete is True
+        assert service.sync.continuation() is None
+        assert service.store.get_state("last_full_at")
+    finally:
+        service.close()
+
+
+def test_an_unverified_candidate_survives_a_continuation_across_passes(
+    service: Any, repository: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failed verification after a resumed window must not drop the work it could not do."""
+    from content_server_mcp.errors import UpstreamUnavailable
+
+    service.sync.run(mode="full")
+    cursor = service.store.get_state("search_cursor")
+    repository.delete_node(3004)
+    # Contracts and one of its documents move, so the window has more than one row and
+    # a page budget of one page really does cut it short.
+    repository.touch(2002)
+    repository.touch(3003)
+    repository.touch(3001)
+
+    # Pass one: the window does not fit its page budget, so a continuation is stored.
+    service.sync.settings = dataclasses.replace(
+        service.sync.settings, sync_max_pages_per_pass=1, sync_page_size=1
+    )
+    first = service.sync.run(mode="incremental")
+    assert first.complete is False
+    window_until = (service.sync.continuation() or {})["window"]["until"]
+
+    # Pass two: the window finishes, but the deletion candidate cannot be verified.
+    real_get_node = service.client.get_node
+
+    def broken(node_id: int, **kwargs: Any) -> Any:
+        if node_id == 3004:
+            raise UpstreamUnavailable("node read failed")
+        return real_get_node(node_id, **kwargs)
+
+    service.sync.settings = dataclasses.replace(
+        service.sync.settings, sync_max_pages_per_pass=500, sync_page_size=100
+    )
+    monkeypatch.setattr(service.client, "get_node", broken)
+    second = service.sync.run(mode="incremental")
+    assert second.complete is False
+    assert service.store.get_state("search_cursor") == cursor, "the window stays unread"
+
+    continuation = service.sync.continuation()
+    assert continuation is not None and continuation["kind"] == "delta"
+    assert continuation["roots_done"] == [2000], "the search part is done and stays done"
+    assert continuation["containers_pending"] == [2002], "the check that failed is still owed"
+
+    # Pass three: the candidate reads back as gone, the owed check finishes, and the
+    # cursor moves to the window's end - no re-search of pages already read.
+    monkeypatch.setattr(service.client, "get_node", real_get_node)
+    third = service.sync.run(mode="incremental")
+    assert third.complete is True
+    assert service.store.get_node(3004) is None, "the confirmed deletion is tombstoned"
+    assert service.store.get_state("search_cursor") == window_until
+    assert service.sync.continuation() is None

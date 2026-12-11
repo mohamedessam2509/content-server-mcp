@@ -559,12 +559,41 @@ class SyncEngine:
     # ---- full walk ----------------------------------------------------
 
     def _run_full(self, stats: SyncStats, deadline: float | None) -> None:
+        """Walk every root, then confirm every node the walk did not see.
+
+        A walk that runs out of budget is resumed, not restarted: the continuation
+        records the roots that finished and every node the walk has accounted for, so
+        the next pass picks up at the first unfinished root instead of spending its
+        whole budget on the pages it already read. A walk that always restarted from
+        the beginning could never finish under a budget smaller than the tree, which
+        is the opposite of what a continuation is for.
+
+        ``seen`` travels with the continuation because the deletion phase is
+        ``everything live minus everything seen``: rebuilding it from the walk alone
+        would leave the roots walked in an earlier pass looking like candidates, and
+        re-reading every one of them is both expensive and a wrong "moved" count.
+        """
+        continuation = self._load_continuation()
+        resumed = continuation is not None and continuation.get("kind") == "full"
+        roots_done: set[int] = set()
         seen: set[int] = set()
+        if resumed and continuation is not None:
+            roots_done = {int(root) for root in continuation.get("roots_done") or ()}
+            seen = {int(node_id) for node_id in continuation.get("seen") or ()}
+            logger.info(
+                "resuming an unfinished full walk: %d root(s) already walked, %d node(s) "
+                "already accounted for",
+                len(roots_done),
+                len(seen),
+            )
         complete = True
         for root in self.settings.sync_roots:
+            if root in roots_done:
+                continue
             if _expired(deadline, self._monotonic):
                 stats.complete = False
                 stats.errors.append("deadline reached before the walk finished")
+                self._save_walk_continuation(roots_done, seen, "the walk did not finish")
                 return
             try:
                 root_node = self.client.get_node(root)
@@ -579,19 +608,13 @@ class SyncEngine:
             if not walk.complete:
                 complete = False
                 stats.errors.append(f"walk of root {root} incomplete: {walk.reason}")
+                continue
+            roots_done.add(root)
 
         if not complete:
             stats.complete = False
             stats.errors.append("deletions skipped: the walk did not complete")
-            self._save_continuation(
-                {
-                    "kind": "full",
-                    "roots_pending": [
-                        root for root in self.settings.sync_roots if root not in seen
-                    ],
-                    "reason": "the walk did not complete",
-                }
-            )
+            self._save_walk_continuation(roots_done, seen, "the walk did not complete")
             return
 
         # Every node the walk did not see is a candidate deletion, and each one is
@@ -604,20 +627,32 @@ class SyncEngine:
             if _expired(deadline, self._monotonic):
                 stats.complete = False
                 stats.errors.append("deadline reached before the deletion check finished")
-                self._save_continuation(
-                    {"kind": "full", "reason": "the deletion check did not finish"}
-                )
+                self._save_walk_continuation(roots_done, seen, "the deletion check did not finish")
                 return
-            self._confirm_gone(node_id, stats)
+            if self._confirm_gone(node_id, stats):
+                # Resolved, either way: tombstoned, out of scope, or re-applied as
+                # present. An unverified node stays a candidate for the next pass.
+                seen.add(node_id)
         if self._note_unverified_candidates(stats):
             # A walk that could not confirm every candidate is not a reconciliation, so
             # it does not get to say the tree was walked: the interval keeps the walk
             # owed instead of waiting for the next one.
-            self._save_continuation(
-                {"kind": "full", "reason": "deletion candidates could not be verified"}
+            self._save_walk_continuation(
+                roots_done, seen, "deletion candidates could not be verified"
             )
             return
         self.store.set_state(STATE_LAST_FULL, stats.started_at)
+
+    def _save_walk_continuation(self, roots_done: set[int], seen: set[int], reason: str) -> None:
+        """Persist where the walk got to, so the next pass continues instead of restarting."""
+        self._save_continuation(
+            {
+                "kind": "full",
+                "roots_done": sorted(roots_done),
+                "seen": sorted(seen),
+                "reason": reason,
+            }
+        )
 
     def _walk_container(
         self,
@@ -683,7 +718,7 @@ class SyncEngine:
                 continue
             self._confirm_gone(child_id, stats)
 
-    def _confirm_gone(self, node_id: int, stats: SyncStats) -> None:
+    def _confirm_gone(self, node_id: int, stats: SyncStats) -> bool:
         """Tombstone a node only once the node itself says it is gone.
 
         Absence from a child listing is not evidence of deletion. A node can be
@@ -701,6 +736,10 @@ class SyncEngine:
         * a read that fails any other way (403, 5xx, timeout) leaves the mirror
           untouched and is counted as unverified, because "I could not check" is
           not "it is gone".
+
+        Returns whether the node's state was established. ``False`` means the caller
+        still owes this node a look, which is what keeps it on the next pass's
+        candidate list instead of being treated as accounted for.
         """
         try:
             node = self.client.get_node(node_id)
@@ -712,12 +751,12 @@ class SyncEngine:
                     "proxy in front of the server returns; not treating it as a deletion",
                     node_id,
                 )
-                return
+                return False
             if self.store.mark_deleted(node_id, source="verify"):
                 stats.deleted += 1
                 logger.info("tombstoned node %s: the node itself answers 404", node_id)
             self._tombstone_descendants(node_id, "verify", stats)
-            return
+            return True
         except ConnectorError as exc:
             stats.unverified += 1
             logger.warning(
@@ -726,7 +765,7 @@ class SyncEngine:
                 exc.code,
                 exc.message,
             )
-            return
+            return False
         # The node's own mirrored chain describes where it used to be. Scope is
         # decided from the parent the server just reported.
         scope = self.store.in_scope_from(node.parent_id, self.settings.sync_roots)
@@ -739,7 +778,7 @@ class SyncEngine:
                     node_id,
                 )
             self._tombstone_descendants(node_id, "out-of-scope", stats)
-            return
+            return True
         if scope is None:
             # The fresh parent is not in the mirror, so where the node now lives
             # cannot be decided. Withholding the row would be a deletion claim the
@@ -752,10 +791,18 @@ class SyncEngine:
                 node_id,
                 node.parent_id,
             )
-            return
+            return False
+        mirrored = self.store.get_node(node_id, include_deleted=True)
+        moved = mirrored is None or mirrored.node.parent_id != node.parent_id
         self._apply(node, stats)
-        stats.moved += 1
-        logger.info("node %s still exists but is no longer under its mirrored parent", node_id)
+        if moved:
+            stats.moved += 1
+            logger.info("node %s still exists but is no longer under its mirrored parent", node_id)
+        else:
+            # Confirming a candidate that never moved is normal after a resumed walk;
+            # counting it as a move reported movement that did not happen.
+            logger.debug("node %s is still present under its mirrored parent", node_id)
+        return True
 
     def _tombstone_descendants(self, node_id: int, source: str, stats: SyncStats) -> None:
         """A container that is gone takes its mirrored children with it.
