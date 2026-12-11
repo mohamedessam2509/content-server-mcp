@@ -607,6 +607,8 @@ class ConnectorService:
         # decide any of that. The CLI's `sync` subcommand is the operator's route.
         self._cached_surface("cs_sync_now")
         stats = self.sync.run(mode=mode, deadline_seconds=max_seconds)
+        # A pass changes what readiness would say, so the cached verdict goes.
+        self.health.invalidate_readiness()
         # An incomplete pass is not a success. ``ok: true`` next to
         # ``complete: false`` told an agent the sync worked when the mirror had just
         # failed to advance its cursor, so the flag now follows the pass.

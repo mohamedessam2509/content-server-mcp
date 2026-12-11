@@ -216,6 +216,10 @@ class HealthService:
         self._readiness = (now, verdict)
         return verdict
 
+    def invalidate_readiness(self) -> None:
+        """Drop the cached readiness verdict after something changed it."""
+        self._readiness = None
+
     # ---- individual checks --------------------------------------------
 
     def _sync_lag_check(self) -> Check:
