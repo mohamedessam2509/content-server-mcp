@@ -268,11 +268,14 @@ check health before telling anyone the repository has nothing on a topic.
 
 ## The REST surface it uses
 
-**Primary target: OpenText Content Server 26.4.** The endpoint map, the payload
-shapes and the tests were checked against the published 26.4 REST API
-specification ("Content Server Rest API" 2.1.0, OAS 3.0, developer.opentext.com)
-and its Implementation Notes. Everything below is the call 26.4 documents, with
-the shape that call returns.
+See [docs/spec-verification.md](docs/spec-verification.md) for the per-surface
+verification record, schema references, unresolved conflicts, and wire shapes
+that still need a live 26.4 check.
+
+**Primary target: OpenText Content Server 26.4.** The endpoint map and schema
+findings are checked against the published 26.4 REST API specification
+("Content Server Rest API" 2.1.0, OAS 3.0.3). The verification log separates
+what that document declares from wire shapes that still require a live check.
 
 Every path lives in `content_server_mcp/endpoints.py`, once, because one
 deployment may sit behind a different `otcs` context path.
@@ -280,12 +283,12 @@ deployment may sit behind a different `otcs` context path.
 | Purpose | Call in 26.4 | What comes back |
 | --- | --- | --- |
 | ticket login | `POST /api/v1/auth` form `username`, `password` | `{"ticket": ...}`, then header `OTCSTicket` |
-| identity | `GET /api/v1/auth`, no projection (there is no `/v2/me` in 26.4) | `{"data": {id, name, display_name, ...}}` |
+| identity | `GET /api/v1/auth`, no projection (there is no `/v2/me` in 26.4) | `auth_UserInfo.data` references `auth_Data`; identity fields are direct members, not under `properties`; verify the wire response live |
 | groups | `GET /api/v2/members/memberof?page=&limit=` | `results[].data.properties` with `id` and `name`; no paging block published, so it is read until a short page |
 | node | `GET /api/v2/nodes/{id}?fields=properties&fields=versions.element(0)` | `results.data.properties` + latest `versions` |
-| children | `GET /api/v2/nodes/{id}/nodes?page=&limit=&show_hidden=true&fields=...` | `results[]` **or** one `results.data`, plus `collection.paging` |
+| children | `GET /api/v2/nodes/{id}/nodes?page=&limit=&show_hidden=true&fields=...` | schema: one `results` object with `data`; live response still to verify |
 | versions | `GET /api/v2/nodes/{id}/versions?order=asc&page=&limit=` | `results[].data.versions` + `collection[0].paging[0]` (`limit`, `page`, `page_total`) |
-| renditions | `GET /api/v2/nodes/{id}/versions/{n}/renditions` | `data[]` **or** `results.data` (a list, or one object when filtered) |
+| renditions | `GET /api/v2/nodes/{id}/versions/{n}/renditions` | schema declares root `data[]`; operation prose instead describes `results.data`; live envelope is unverified |
 | rendition bytes | `GET .../renditions/content?rendition_type=<kind>` (`rendition_type` is required) | the file |
 | search | `POST /api/v2/search` form `where`, `page`, `limit`, `sort`, `select` (a list of regions) | `results[].data.properties` + `collection.paging.total_count` |
 | permissions | `GET /api/v2/nodes/{id}/permissions?page=&limit=` | `results[].data.permissions[]` of `{permissions, right_id, type}` |
@@ -295,8 +298,9 @@ deployment may sit behind a different `otcs` context path.
 
 ### Confirmed against the 26.4 specification
 
-These are read off OpenText's published OpenAPI document for 26.4 ("Content
-Server Rest API" 2.1.0, OAS 3.0.3) and are what the code and the simulator do:
+These findings describe the published OpenAPI document, not a verified live
+response. See the verification log for schema references and unresolved wire
+behavior:
 
 * **Search takes one LQL clause and a list of regions.** `POST /v2/search` has no
   `query` parameter and no `regions` parameter - `regions` is in the *response*.
@@ -308,10 +312,10 @@ Server Rest API" 2.1.0, OAS 3.0.3) and are what the code and the simulator do:
   comma separated string, the member is an integer id with no name beside it, and
   `type` enumerates exactly `owner`, `group`, `public` and `custom`. Mirror mode
   therefore matches on the member id, and the four type values are kept as sent.
-* **Identity is `GET /api/v1/auth`** and returns `{"data": {...}}` with an integer
-  `id`, a `name` (the login) and `display_name`. Its `fields` projection is
-  top-level (`fields=data`); the response has no `properties` block, so the
-  connector sends no projection at all.
+* **Identity uses `GET /api/v1/auth`.** The 200 schema references `auth_UserInfo`
+  and `auth_Data`, which define identity fields directly under `data`, not under
+  `properties`. The actual wire response still needs a live check. The connector
+  sends no projection.
 * **Versions page with `limit`, `page` and `page_total`** under
   `collection[0].paging[0]` - there is no `total_count` in that block, and a
   client that expected one would report zero versions.
@@ -328,17 +332,14 @@ Server Rest API" 2.1.0, OAS 3.0.3) and are what the code and the simulator do:
 
 ### Not confirmed, and how the connector behaves until it is
 
-* **The children envelope.** The document declares one `results.data` object for
-  `GET /v2/nodes/{id}/nodes`, while OpenText's own client library (pyxecm) shows
-  two children as `results[].data.properties`. A folder with two children is not
-  going to answer with one, so the schema looks wrong - but "looks wrong" is not
-  "verified". The client reads both, and the simulator can answer in either
-  (`Faults.children_envelope`), including the zero-child and one-child cases where
-  the two shapes are indistinguishable.
-* **The rendition list envelope.** The schema says top-level `data[]`; the
-  operation text says `results.data` is a list when unfiltered and one object when
-  filtered. All three are read, and the shape that arrived is logged at debug
-  level.
+* **The children envelope.** `getSubnodes2` references `nodes_BrowseResult2`,
+  whose schema declares one `results.data` object, while the pyxecm example
+  iterates `results` as a list. The live response still needs confirmation, including zero, one and multiple child
+  cases. The client accepts alternate envelopes defensively.
+* **The rendition list envelope.** The response schema declares root `data[]`,
+  while the operation prose describes `results.data` as a list when unfiltered
+  and one object when filtered. The actual live envelope is unknown. The client
+  accepts the three candidate shapes and logs the shape it receives.
 * **Any modified-date search region.** The 26.4 document publishes none. The
   delta pass sends a *closed* window (`{OTModifyDate:(QLRANGE "YYYYMMDD ~
   YYYYMMDD")}`, following OpenText's LQL material), it is overridable with
@@ -354,9 +355,8 @@ Server Rest API" 2.1.0, OAS 3.0.3) and are what the code and the simulator do:
   page and reported (`groups_complete`). Mirror mode says so in a denial reason
   rather than presenting an under-grant as an answer.
 
-The client accepts the older `results.collection` envelope as well as the 26.4
-shapes, and treats anything it cannot read as a `protocol_error` with the URL
-attached - never as "no results". That distinction is what keeps an unreadable
+The client accepts alternate envelopes as well as the shapes it expects, and
+treats anything it cannot read as a `protocol_error` with the URL attached - never as "no results". That distinction is what keeps an unreadable
 answer from moving the sync cursor.
 
 ## Honest limits
