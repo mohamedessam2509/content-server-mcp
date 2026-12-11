@@ -105,15 +105,32 @@ than waved through, because "the server did not say" is not a permitted type.
 
 ## `cs_permissions`
 
-`node_id` → the ACL entries the connector holds (`entries[]`, `source`,
-`acl_synced_at`) and, in mirror mode, `effective_rights` for the acting identity.
-In passthrough mode `effective_rights` is `null` with a note, because upstream
-decides and a local guess would be misleading.
+`node_id` → the entries that apply to the acting identity (`entries[]`,
+`acl_scope`), where they came from (`source`), when the mirror last saw them
+(`acl_synced_at`) and, in mirror mode, `effective_rights`. In passthrough mode
+`effective_rights` is `null` with a note, because upstream decides and a local
+guess would be misleading.
 
-In mirror mode this call is gated like any other node read: an ACL names every
-member and every right on the node, so reading the ACL of a node the identity may
-not see would disclose the node's whole access list. A node the identity cannot
-see comes back as `permission_denied`, not as its entries.
+This call is gated like any other node read: an ACL names every member and every
+right on the node, so reading the ACL of a node the identity may not see would
+disclose the node's whole access list. A node the identity cannot see comes back
+as `permission_denied`, not as its entries.
+
+`acl_scope` says what `entries[]` is:
+
+* `identity` (default) - the grants that apply to the acting identity: its own
+  entries and public ones. A caller that holds only `see` gets this and nothing
+  wider; knowing a node exists is not permission to read who else can open it.
+* `full` - the node's whole access list. Operator-only: it needs
+  `CSM_EXPOSE_RAW_ACL=true`, which `Settings.validate` refuses in mirror mode, and
+  it is still not returned to a caller that holds only `see`.
+
+In passthrough mode the ACL is read from Content Server on every call and the
+mirror's copy is refreshed from it. A cached ACL is never reported as the current
+one, and a failed read raises instead of falling back to the copy: a failed read
+is not evidence that the old grants still stand. With no identity configured,
+passthrough returns `entries: []` and says so - the connector cannot tell which
+entries apply to the caller and does not guess.
 
 ## `cs_audit`
 

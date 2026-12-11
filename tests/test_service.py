@@ -77,7 +77,12 @@ def test_permissions_in_passthrough_do_not_fake_an_evaluation(service: Any) -> N
     assert result["permission_mode"] == "passthrough"
     assert result["effective_rights"] is None
     assert "Content Server" in result["note"]
-    assert {entry["name"] for entry in result["entries"]}
+    # A raw ACL is operator material now: without CSM_EXPOSE_RAW_ACL the answer
+    # carries only the entries that apply to the acting identity, and this
+    # deployment configures none, so the connector says nothing rather than
+    # handing out the node's whole access list.
+    assert result["acl_scope"] == "identity"
+    assert result["entries"] == []
 
 
 def test_permissions_in_mirror_mode_are_evaluated(mirrored_service: Callable[..., Any]) -> None:

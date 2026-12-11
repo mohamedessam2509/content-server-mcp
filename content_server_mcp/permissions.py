@@ -180,6 +180,29 @@ class PermissionMirror:
                 rights.update(right.lower() for right in entry.rights)
         return frozenset(rights)
 
+    def entries_for(self, entries: Iterable[PermissionEntry]) -> tuple[PermissionEntry, ...]:
+        """The entries that apply to this identity: its own grants and public ones.
+
+        This is the safe answer to "why can I see this": it says what the identity
+        was granted without listing every other member of the node. A See-only
+        caller has no business reading the node's whole access list, and an ACL
+        entry names a member - a person or a group - which is information about
+        them, not about the node.
+        """
+        if not self.identity.user:
+            return ()
+        subjects = set(self.subjects())
+        subject_ids = self.subject_ids()
+        kept: list[PermissionEntry] = []
+        for entry in entries:
+            kind = entry.kind.lower()
+            name = entry.name.lower()
+            public = kind in PUBLIC_KINDS or name in PUBLIC_KINDS
+            by_id = entry.right_id is not None and entry.right_id in subject_ids
+            if public or by_id or name in subjects:
+                kept.append(entry)
+        return tuple(kept)
+
     def decide(
         self,
         entries: Iterable[PermissionEntry],

@@ -170,6 +170,7 @@ documents all of them. The ones that change behaviour:
 | `CSM_PER_CALLER_IDENTITY` | `false` | opt in to using each request's own Content Server ticket instead of one process identity - [docs/per-caller-identity.md](docs/per-caller-identity.md) |
 | `CSM_TICKET_HEADER` | `OTCSTicket` | header a caller's ticket arrives in, in per-caller mode |
 | `CSM_PERMISSION_MODE` | `passthrough` | `passthrough` or `mirror` - see below |
+| `CSM_EXPOSE_RAW_ACL` | `false` | operator-only: let `cs_permissions` return a node's whole ACL instead of the caller's own entries (refused in mirror mode) |
 | `CSM_IDENTITY_USER` / `CSM_IDENTITY_GROUPS` | - | whose ACLs to enforce in mirror mode |
 | `CSM_SYNC_ROOTS` | `2000` | container node ids to mirror |
 | `CSM_SYNC_STRATEGY` | `search` | `search` (delta + targeted deletion check) or `full` (always walk) |

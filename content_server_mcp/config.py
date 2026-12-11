@@ -180,6 +180,12 @@ class Settings:
 
     per_caller_identity: bool = False
 
+    # Raw ACLs are operator material: they name every member and every right on a
+    # node. The default answer to "what may I do here" is the acting identity's own
+    # entries plus its effective rights, which is what a See-only caller needs and
+    # all it may have.
+    expose_raw_acl: bool = False
+
     verify_tls: bool = True
     ca_bundle: str | None = None
     timeout_seconds: float = 30.0
@@ -318,6 +324,9 @@ class Settings:
                 get("PER_CALLER_IDENTITY", "false") or "false",
                 field_name="CSM_PER_CALLER_IDENTITY",
             ),
+            expose_raw_acl=_bool(
+                get("EXPOSE_RAW_ACL", "false") or "false", field_name="CSM_EXPOSE_RAW_ACL"
+            ),
             verify_tls=_bool(get("VERIFY_TLS", "true") or "true", field_name="CSM_VERIFY_TLS"),
             ca_bundle=(get("CA_BUNDLE") or None),
             timeout_seconds=_float(
@@ -426,6 +435,14 @@ class Settings:
                 hint="Mirroring evaluates ACLs locally, so it must know whose permissions to "
                 "evaluate. Set CSM_IDENTITY_USER or switch to passthrough.",
             )
+        if self.expose_raw_acl and self.permission_mode == "mirror":
+            raise ConfigError(
+                "CSM_EXPOSE_RAW_ACL=true is not available in mirror mode",
+                hint="A mirror serves callers who are not the operator, and a raw ACL names "
+                "every member and right on the node. The permission read reports the acting "
+                "identity's own entries instead. Raw ACLs are for a single-identity "
+                "passthrough deployment whose operator is the caller.",
+            )
         if self.per_caller_identity and self.permission_mode == "mirror":
             raise ConfigError(
                 "CSM_PER_CALLER_IDENTITY cannot be combined with CSM_PERMISSION_MODE=mirror",
@@ -467,6 +484,7 @@ class Settings:
             "otds_client_secret": present(self.otds_client_secret),
             "ticket_header": self.ticket_header,
             "per_caller_identity": self.per_caller_identity,
+            "expose_raw_acl": self.expose_raw_acl,
             "verify_tls": self.verify_tls,
             "ca_bundle": self.ca_bundle,
             "timeout_seconds": self.timeout_seconds,

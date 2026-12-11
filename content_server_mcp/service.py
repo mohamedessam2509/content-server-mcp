@@ -294,44 +294,104 @@ class ConnectorService:
         return payload
 
     def permissions(self, node_id: int) -> dict[str, Any]:
-        """Effective rights for the acting identity, plus the raw mirrored ACL.
+        """What the acting identity may do on a node, without handing out the ACL.
 
-        A caller that cannot read permissions upstream gets the mirror's copy
-        instead of an error: that is the whole point of mirroring them. What the
-        mirror cannot do is hand the ACL of a node the caller may not see - the
-        entries name every member and every right on the node, so an ungated
-        permission read is a disclosure of the node's whole access list. The gate
-        runs first, and in passthrough mode it is a no-op because Content Server
-        has already decided.
+        Three rules, each of which used to be broken:
+
+        * **A permission read is a node read.** An ACL names every member and every
+          right on the node, so the gate runs first, exactly as it does for the
+          node itself.
+        * **The whole ACL is operator material.** By default the answer carries the
+          entries that apply to the acting identity - its own grants and public
+          ones - and says so with ``acl_scope: "identity"``. The full list is only
+          returned when the operator turned on ``CSM_EXPOSE_RAW_ACL``, which
+          ``Settings.validate`` refuses in mirror mode and which a See-only caller
+          does not get either: knowing that a node exists is not permission to read
+          its access list.
+        * **Passthrough never answers from the cache.** Content Server decides in
+          passthrough mode, so the ACL is read upstream on every call and the
+          mirror's copy is refreshed from it. Serving the mirrored copy would report
+          a permission state that may be hours old as if it were current, and
+          falling back to it when the read fails would be worse: a failed read is
+          not evidence that the old grants still stand.
         """
         self._gate(node_id)
-        entries, synced_at = self.store.get_acl(node_id)
-        source = "mirror"
-        if not entries:
-            entries = self.client.get_permissions(node_id)
-            self.store.set_acl(node_id, entries)
-            source = "upstream"
-        payload: dict[str, Any] = {
+        raw_allowed = self.settings.expose_raw_acl and (
+            not self.mirror.enabled or self._holds(node_id, SEE_CONTENTS)
+        )
+        if self.mirror.enabled:
+            entries, synced_at = self.store.get_acl(node_id)
+            source = "mirror"
+            if not entries:
+                entries = self.client.get_permissions(node_id)
+                self.store.set_acl(node_id, entries)
+                source = "upstream"
+            payload: dict[str, Any] = {
+                "ok": True,
+                "node_id": node_id,
+                "identity": self.mirror.identity.to_dict(),
+                "permission_mode": self.settings.permission_mode,
+                "entries": [entry.to_dict() for entry in entries],
+                "acl_synced_at": synced_at,
+                "source": source,
+                "acl_scope": "full",
+                "effective_rights": sorted(self.mirror.rights_for(entries)),
+            }
+            if not raw_allowed:
+                scoped = self.mirror.entries_for(entries)
+                payload["entries"] = [entry.to_dict() for entry in scoped]
+                payload["acl_scope"] = "identity"
+                payload["acl_note"] = (
+                    "entries are the grants that apply to the acting identity; the node's "
+                    "whole access list is operator-only"
+                )
+            return payload
+
+        # Passthrough: Content Server decides, for the identity whose credential is
+        # in use, so the only honest answer is a live read.
+        entries = self.client.get_permissions(node_id)
+        self.store.set_acl(node_id, entries)
+        payload = {
             "ok": True,
             "node_id": node_id,
-            "identity": self.mirror.identity.to_dict(),
+            "identity": self.settings.identity.to_dict(),
             "permission_mode": self.settings.permission_mode,
             "entries": [entry.to_dict() for entry in entries],
-            "acl_synced_at": synced_at,
-            "source": source,
-        }
-        if self.mirror.enabled:
-            payload["effective_rights"] = sorted(self.mirror.rights_for(entries))
-        else:
+            "acl_synced_at": self.store.get_acl(node_id)[1],
+            "source": "upstream",
+            "acl_scope": "full" if raw_allowed else "identity",
             # Passthrough means Content Server decides, for the identity whose
-            # credentials we hold. Reporting a locally computed answer here
-            # would be a guess dressed as a fact.
-            payload["effective_rights"] = None
-            payload["note"] = (
+            # credentials we hold. Reporting a locally computed answer here would be
+            # a guess dressed as a fact.
+            "effective_rights": None,
+            "note": (
                 "passthrough mode: access is enforced by Content Server for the "
                 "authenticated identity, so no local evaluation is reported"
+            ),
+        }
+        if not raw_allowed:
+            scoped = self._entries_for_identity(entries)
+            payload["entries"] = [entry.to_dict() for entry in scoped]
+            payload["acl_note"] = (
+                "entries are the grants that apply to the acting identity; the node's "
+                "whole access list is operator-only (CSM_EXPOSE_RAW_ACL)"
             )
         return payload
+
+    def _entries_for_identity(self, entries: Sequence[Any]) -> tuple[Any, ...]:
+        """Which entries apply to the acting identity in passthrough mode."""
+        if self.mirror.identity.user:
+            return self.mirror.entries_for(entries)
+        return ()
+
+    def _holds(self, node_id: int, right: str) -> bool:
+        """Whether the acting identity holds ``right``, without raising."""
+        try:
+            entries, age = self._acl_for(node_id)
+            self.mirror.require(entries, require=right, acl_age_seconds=age, node_id=node_id)
+        except PermissionDenied:
+            return False
+        return True
 
     def whoami(self) -> dict[str, Any]:
         resolved: dict[str, Any] | None = None
