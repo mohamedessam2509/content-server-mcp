@@ -63,6 +63,7 @@ from .models import (
     Rendition,
     RenditionFile,
     SearchPage,
+    VersionHistory,
 )
 from .transport import Transport
 
@@ -647,8 +648,8 @@ class ContentServerClient:
 
     # ---- versions and renditions --------------------------------------
 
-    def list_versions(self, node_id: int) -> tuple[NodeVersion, ...]:
-        """Version history, oldest first.
+    def list_versions(self, node_id: int) -> VersionHistory:
+        """Version history, oldest first, with whether it is the whole history.
 
         26.4 returns ``{"results": [{"data": {"versions": {...}}}, ...]}`` with
         paging under ``collection[0].paging[0]`` as ``limit``, ``page`` and
@@ -656,17 +657,25 @@ class ContentServerClient:
         asks for oldest first and the loop follows ``page_total`` within a bounded
         number of pages.
 
+        The answer says whether the walk saw everything. A listing that stops at the
+        page limit, or that cannot tell whether more pages exist, is returned as
+        partial: its last entry is not the latest version, and a caller that assumed
+        otherwise would download an older version and call it current.
+
         A version's ``owner_id`` is the id of the version owner; the schema
         publishes no creator name, so ``created_by`` stays empty unless something
         upstream expands it. Mapping ``owner_id`` into a "created by" field would
         invent an attribution.
         """
         versions: list[NodeVersion] = []
+        complete = True
+        reason: str | None = None
         page = 1
+        page_size = 100
         while True:
             response = self.transport.get(
                 versions_path(self.endpoints, node_id),
-                params=[("order", "asc"), ("page", str(page)), ("limit", "100")],
+                params=[("order", "asc"), ("page", str(page)), ("limit", str(page_size))],
             )
             payload = response.json()
             require_results_envelope(payload, "GET /api/v2/nodes/{id}/versions")
@@ -690,18 +699,27 @@ class ContentServerClient:
                 )
             info = paging_info(payload)
             page_total = info.get("page_total")
-            if not items or page_total is None or page >= page_total:
+            if not items:
+                break
+            if page_total is not None:
+                if page >= page_total:
+                    break
+            elif len(items) < page_size:
+                # No paging block, but a short page: the server has nothing more.
                 break
             page += 1
             if page > MAX_VERSION_PAGES:
-                logger.warning(
-                    "node %s has more than %s version pages; listing stopped at page %s",
-                    node_id,
-                    MAX_VERSION_PAGES,
-                    MAX_VERSION_PAGES,
+                complete = False
+                reason = f"the listing stopped at its {MAX_VERSION_PAGES}-page limit" + (
+                    f" with {page_total} pages reported" if page_total is not None else ""
                 )
+                logger.warning("node %s: %s", node_id, reason)
                 break
-        return tuple(sorted(versions, key=lambda version: version.version_number))
+        return VersionHistory(
+            versions=tuple(sorted(versions, key=lambda version: version.version_number)),
+            complete=complete,
+            reason=reason,
+        )
 
     def list_renditions(self, node_id: int, version_number: int) -> tuple[Rendition, ...]:
         """Renditions of one version.

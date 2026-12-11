@@ -268,8 +268,9 @@ class Store:
             # both here means a concurrent tombstone either lands first (and this
             # write becomes a no-op) or lands after (and wins).
             existing = conn.execute(
-                "SELECT name, parent_id, mime_type, size, modified_at, owner, description, "
-                "container, deleted, acl_json FROM nodes WHERE id=?",
+                "SELECT name, type, subtype, parent_id, mime_type, size, modified_at, created_at, "
+                "owner, description, version_count, container, deleted, acl_json "
+                "FROM nodes WHERE id=?",
                 (node.id,),
             ).fetchone()
             if existing is not None and existing["deleted"] and not revive:
@@ -322,14 +323,22 @@ class Store:
                 self._append_change(conn, node.id, "added", now, source)
                 return "added"
 
+            # Every field the mirror reports is compared. Leaving one out is how a real
+            # change went unrecorded: a document whose type, subtype, version count or
+            # creation time moved kept its old row and produced no change record, so
+            # cs_changes never told anyone it had changed.
             changed = (
                 existing["name"] != node.name
+                or existing["type"] != node.type
+                or existing["subtype"] != node.subtype
                 or existing["parent_id"] != node.parent_id
                 or existing["mime_type"] != node.mime_type
                 or existing["size"] != node.size
                 or existing["modified_at"] != node.modified_at
+                or existing["created_at"] != node.created_at
                 or existing["owner"] != node.owner
                 or existing["description"] != node.description
+                or existing["version_count"] != node.version_count
                 or bool(existing["container"]) != bool(node.container)
                 or bool(existing["deleted"])
                 or (acl_json is not None and existing["acl_json"] != acl_json)
@@ -626,6 +635,69 @@ class Store:
     def get_state(self, key: str, default: str | None = None) -> str | None:
         row = self._conn.execute("SELECT value FROM sync_state WHERE key=?", (key,)).fetchone()
         return row["value"] if row is not None else default
+
+    def start_pass(self, stats: dict[str, Any]) -> int:
+        """Open a pass record before the pass applies anything, and close abandoned ones.
+
+        A record written only at the end describes a pass that may have died halfway
+        with nothing recorded at all: the row that would say "this pass did not
+        finish" was written by the code that never ran, so the mirror looked current.
+        Opening the row first means a crash leaves a visible unfinished pass, and the
+        next pass closes it as abandoned - which is a verified statement, because only
+        one writer holds the lock at a time.
+        """
+        now = utc_now()
+        with self.transaction() as conn:
+            abandoned = conn.execute(
+                "SELECT id, mode, started_at FROM sync_passes WHERE finished_at IS NULL"
+            ).fetchall()
+            for row in abandoned:
+                conn.execute(
+                    "UPDATE sync_passes SET finished_at=?, complete=0, errors=? WHERE id=?",
+                    (
+                        now,
+                        json.dumps(
+                            [
+                                f"abandoned: the process stopped before this {row['mode']} pass "
+                                f"finished (started {row['started_at']})"
+                            ]
+                        ),
+                        row["id"],
+                    ),
+                )
+            cursor = conn.execute(
+                "INSERT INTO sync_passes (mode, strategy, started_at, finished_at, scanned, "
+                "added, updated, deleted, pages, complete, errors, cursor) "
+                "VALUES (?,?,?,NULL,0,0,0,0,0,0,'[]',NULL)",
+                (
+                    stats.get("mode", "incremental"),
+                    stats.get("strategy", "search"),
+                    stats.get("started_at") or now,
+                ),
+            )
+            return int(cursor.lastrowid or 0)
+
+    def finish_pass(self, pass_id: int, stats: dict[str, Any]) -> None:
+        """Close a pass record opened by :meth:`start_pass` with what it did."""
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE sync_passes SET mode=?, strategy=?, finished_at=?, scanned=?, added=?, "
+                "updated=?, deleted=?, pages=?, complete=?, errors=?, cursor=? WHERE id=?",
+                (
+                    stats.get("mode", "incremental"),
+                    stats.get("strategy", "search"),
+                    stats.get("finished_at"),
+                    stats.get("scanned", 0),
+                    stats.get("added", 0),
+                    stats.get("updated", 0),
+                    stats.get("deleted", 0),
+                    stats.get("pages", 0),
+                    1 if stats.get("complete") else 0,
+                    json.dumps(stats.get("errors", [])),
+                    stats.get("cursor"),
+                    pass_id,
+                ),
+            )
 
     def record_pass(self, stats: dict[str, Any]) -> None:
         with self.transaction() as conn:

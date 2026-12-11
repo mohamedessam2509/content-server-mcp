@@ -260,6 +260,28 @@ class ChangeRecord:
         }
 
 
+@dataclass(frozen=True)
+class VersionHistory:
+    """A version listing plus whether it is the whole listing.
+
+    ``complete=False`` means the walk stopped at a page limit or could not tell
+    whether more pages existed. That matters more than it sounds: the last entry of a
+    partial listing is not the latest version, so a caller that takes ``versions[-1]``
+    as "latest" downloads the wrong document version while reporting success.
+    """
+
+    versions: tuple[NodeVersion, ...]
+    complete: bool = True
+    reason: str | None = None
+
+    @property
+    def latest(self) -> NodeVersion | None:
+        """The newest version, or ``None`` when the listing cannot establish it."""
+        if not self.complete or not self.versions:
+            return None
+        return self.versions[-1]
+
+
 @dataclass
 class SyncStats:
     mode: str = "incremental"

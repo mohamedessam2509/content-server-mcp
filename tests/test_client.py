@@ -285,7 +285,10 @@ def test_list_versions_reads_the_versions_block() -> None:
         "collection": [{"paging": [{"page_total": 1}]}],
     }
     client, _ = make_client([payload])
-    versions = client.list_versions(3001)
+    history = client.list_versions(3001)
+    versions = history.versions
+    assert history.complete is True
+    assert history.latest is not None and history.latest.version_number == 2
     assert [version.version_number for version in versions] == [1, 2]
     assert versions[1].name == "doc.pdf"
     assert versions[1].size == 190120
@@ -306,8 +309,9 @@ def test_list_versions_follows_page_total() -> None:
         "collection": [{"paging": [{"page_total": 2}]}],
     }
     client, transport = make_client([page_one, page_two])
-    versions = client.list_versions(3001)
-    assert [version.version_number for version in versions] == [1, 2]
+    history = client.list_versions(3001)
+    assert [version.version_number for version in history.versions] == [1, 2]
+    assert history.complete is True
     assert len(transport.calls) == 2
 
 

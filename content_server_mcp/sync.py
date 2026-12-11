@@ -69,6 +69,7 @@ STATE_LAST_ERROR_AT = "last_error_at"
 STATE_FAILED_PASSES = "failed_passes"
 STATE_ROOT_FAILURES = "root_failures"
 STATE_RECONCILE = "reconcile_requested_at"
+STATE_CONTINUATION = "walk_continuation"
 
 
 @dataclass
@@ -236,7 +237,23 @@ class SyncEngine:
             with self.store.sync_writer_lock(
                 timeout_seconds=self.settings.sync_writer_lock_seconds
             ):
+                # The pass record opens before anything is applied, so a pass that dies
+                # halfway leaves evidence instead of looking like no pass at all.
+                pass_id = self.store.start_pass(
+                    {
+                        "mode": mode,
+                        "strategy": self.settings.sync_strategy,
+                        "started_at": started_at,
+                    }
+                )
                 try:
+                    continuation = self._load_continuation()
+                    if continuation is not None and continuation.get("kind") == "full":
+                        # A full walk that ran out of budget is still owed: the record
+                        # is what makes the next pass finish it instead of waiting for
+                        # the interval to come round.
+                        logger.info("resuming an unfinished full walk")
+                        mode = "full"
                     if mode != "full" and self._full_resync_due():
                         # The configured backstop: a delta cannot be a reconciliation,
                         # so the interval has to reach the dispatcher or the setting is
@@ -266,11 +283,34 @@ class SyncEngine:
                     stats.errors.append(f"{type(exc).__name__}: {exc}")
                     stats.complete = False
                 stats.finished_at = utc_now()
-                self._persist(stats, started_at)
+                self._persist(stats, started_at, pass_id)
                 return stats
         finally:
             self._last_run = stats
             self._lock.release()
+
+    # ---- continuation -------------------------------------------------
+
+    def _load_continuation(self) -> dict[str, Any] | None:
+        """What the last pass did not finish, if anything."""
+        raw = self.store.get_state(STATE_CONTINUATION)
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:  # pragma: no cover - written here only
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def _save_continuation(self, payload: dict[str, Any]) -> None:
+        self.store.set_state(STATE_CONTINUATION, json.dumps(payload, sort_keys=True))
+
+    def _clear_continuation(self) -> None:
+        self.store.set_state(STATE_CONTINUATION, "")
+
+    def continuation(self) -> dict[str, Any] | None:
+        """The persisted continuation, for status and tests."""
+        return self._load_continuation()
 
     # ---- delta --------------------------------------------------------
 
@@ -293,10 +333,28 @@ class SyncEngine:
         pass_start = stats.started_at
         cursor = self.store.get_state(STATE_CURSOR)
         since = _overlap_start(cursor, self.settings.sync_delta_overlap_seconds)
+        continuation = self._load_continuation()
+        resumed = continuation is not None and continuation.get("kind") == "delta"
+        roots_done: set[int] = set()
+        pending_containers: set[int] = set()
+        resume_cursor: dict[str, Any] = {}
+        if resumed and continuation is not None:
+            # A window bigger than the page budget never finished, so the cursor never
+            # advanced and every pass redid the same pages. Resuming the stored window
+            # from where it stopped is what turns that livelock into progress.
+            window = continuation.get("window") or {}
+            since = str(window.get("since") or since)
+            pass_start = str(window.get("until") or pass_start)
+            roots_done = {int(root) for root in continuation.get("roots_done") or ()}
+            pending_containers = {
+                int(node_id) for node_id in continuation.get("containers_pending") or ()
+            }
+            resume_cursor = continuation.get("root_cursor") or {}
+            logger.info("resuming the unfinished delta window %s..%s", since, pass_start)
         from_date, to_date = _window_dates(since, pass_start)
         where = modify_date_clause(from_date, to_date, self.settings.sync_delta_where)
         stats.window = f"{from_date}..{to_date}"
-        touched_containers: set[int] = set()
+        touched_containers: set[int] = set(pending_containers)
         applied: set[int] = set()
         newest: str | None = None
         pages = 0
@@ -305,21 +363,47 @@ class SyncEngine:
         # including nodes outside the mirrored subtree, which the mirror would
         # then carry as live rows no configured root accounts for.
         for root in self.settings.sync_roots:
-            page = 1
+            if root in roots_done:
+                continue
+            resuming_root = resume_cursor.get("root") == root
+            page = int(resume_cursor.get("page") or 1) if resuming_root else 1
+            # A page number only means something with the page size it was counted in,
+            # so a resumed root keeps the size the interrupted pass was using.
+            page_limit = (
+                int(resume_cursor.get("page_size") or self.settings.sync_page_size)
+                if resuming_root
+                else self.settings.sync_page_size
+            )
             received = 0
+            # Rows on the pages before a resumed page were applied by the pass that
+            # stopped there, so they count towards the server's total.
+            skipped_rows = (page - 1) * page_limit if resuming_root else 0
             reported_total: int | None = None
             root_failed = False
             while True:
                 if _expired(deadline, self._monotonic):
                     stats.complete = False
                     stats.errors.append("deadline reached before the delta finished")
+                    self._save_continuation(
+                        {
+                            "kind": "delta",
+                            "window": {"since": since, "until": pass_start},
+                            "roots_done": sorted(roots_done),
+                            "root_cursor": {
+                                "root": root,
+                                "page": page,
+                                "page_size": page_limit,
+                            },
+                            "containers_pending": sorted(touched_containers),
+                        }
+                    )
                     return
                 try:
                     result = self.client.search(
                         where=where,
                         parent_id=root,
                         page=page,
-                        limit=self.settings.sync_page_size,
+                        limit=page_limit,
                     )
                 except ConnectorError as exc:
                     # One root failing does not excuse the others, and it does not
@@ -343,6 +427,19 @@ class SyncEngine:
                         stats.errors.append(
                             f"delta page {page} of root {root} came back empty while the "
                             "server reported more pages"
+                        )
+                        self._save_continuation(
+                            {
+                                "kind": "delta",
+                                "window": {"since": since, "until": pass_start},
+                                "roots_done": sorted(roots_done),
+                                "root_cursor": {
+                                    "root": root,
+                                    "page": page,
+                                    "page_size": page_limit,
+                                },
+                                "containers_pending": sorted(touched_containers),
+                            }
                         )
                         return
                     break
@@ -371,26 +468,49 @@ class SyncEngine:
                         f"page budget of {self.settings.sync_max_pages_per_pass} reached "
                         "in the delta"
                     )
+                    self._save_continuation(
+                        {
+                            "kind": "delta",
+                            "window": {"since": since, "until": pass_start},
+                            "roots_done": sorted(roots_done),
+                            "root_cursor": {
+                                "root": root,
+                                "page": page,
+                                "page_size": page_limit,
+                            },
+                            "containers_pending": sorted(touched_containers),
+                        }
+                    )
                     return
 
             if root_failed:
                 continue
+            roots_done.add(root)
             self._clear_root_failure(root)
-            if reported_total is not None and received < reported_total:
+            if reported_total is not None and received + skipped_rows < reported_total:
                 # The server said how many rows the window holds and the walk saw
                 # fewer. That is a short or filtered answer, not a complete one.
                 stats.complete = False
                 stats.errors.append(
-                    f"delta of root {root} returned {received} of the {reported_total} rows "
-                    "the server reported"
+                    f"delta of root {root} returned {received + skipped_rows} of the "
+                    f"{reported_total} rows the server reported"
                 )
 
         # Targeted deletion check: a container whose modify date moved may have
         # lost children. Only containers that appear in the delta are re-listed.
-        for container_id in sorted(touched_containers):
+        remaining = sorted(touched_containers)
+        for position, container_id in enumerate(remaining):
             if _expired(deadline, self._monotonic):
                 stats.complete = False
                 stats.errors.append("deadline reached before the deletion check finished")
+                self._save_continuation(
+                    {
+                        "kind": "delta",
+                        "window": {"since": since, "until": pass_start},
+                        "roots_done": sorted(roots_done | set(self.settings.sync_roots)),
+                        "containers_pending": remaining[position:],
+                    }
+                )
                 return
             walk = self._walk_container(container_id, stats, deadline, apply=False)
             if not walk.complete:
@@ -401,6 +521,7 @@ class SyncEngine:
                 continue
             self._tombstone_missing(container_id, walk.seen, stats)
 
+        self._note_unverified_candidates(stats)
         stats.cursor = since
         self.store.set_state("delta_newest_modified", newest or "")
 
@@ -431,6 +552,15 @@ class SyncEngine:
         if not complete:
             stats.complete = False
             stats.errors.append("deletions skipped: the walk did not complete")
+            self._save_continuation(
+                {
+                    "kind": "full",
+                    "roots_pending": [
+                        root for root in self.settings.sync_roots if root not in seen
+                    ],
+                    "reason": "the walk did not complete",
+                }
+            )
             return
 
         # Every node the walk did not see is a candidate deletion, and each one is
@@ -443,8 +573,19 @@ class SyncEngine:
             if _expired(deadline, self._monotonic):
                 stats.complete = False
                 stats.errors.append("deadline reached before the deletion check finished")
+                self._save_continuation(
+                    {"kind": "full", "reason": "the deletion check did not finish"}
+                )
                 return
             self._confirm_gone(node_id, stats)
+        if self._note_unverified_candidates(stats):
+            # A walk that could not confirm every candidate is not a reconciliation, so
+            # it does not get to say the tree was walked: the interval keeps the walk
+            # owed instead of waiting for the next one.
+            self._save_continuation(
+                {"kind": "full", "reason": "deletion candidates could not be verified"}
+            )
+            return
         self.store.set_state(STATE_LAST_FULL, stats.started_at)
 
     def _walk_container(
@@ -596,6 +737,25 @@ class SyncEngine:
             if self.store.mark_deleted(child_id, source=source):
                 stats.deleted += 1
 
+    def _note_unverified_candidates(self, stats: SyncStats) -> bool:
+        """A deletion candidate nobody could check keeps the pass unfinished.
+
+        The cursor is the window's start time, so advancing it is a claim that
+        everything in that window was accounted for. An unverified candidate is not: it
+        may be deleted, or it may be a document the connector could not read, and
+        moving on leaves a row in the mirror that nothing will look at again - a
+        document reported as present with no way to find out otherwise. So the pass
+        stays incomplete and the window is re-read, which is the safe direction.
+        """
+        if not stats.unverified:
+            return False
+        stats.complete = False
+        stats.errors.append(
+            f"{stats.unverified} deletion candidate(s) could not be verified, so this pass is "
+            "incomplete and the cursor stays where it is"
+        )
+        return True
+
     # ---- persistence --------------------------------------------------
 
     def _apply(
@@ -634,7 +794,7 @@ class SyncEngine:
         elif outcome == "updated":
             stats.updated += 1
 
-    def _persist(self, stats: SyncStats, started_at: str) -> None:
+    def _persist(self, stats: SyncStats, started_at: str, pass_id: int | None = None) -> None:
         payload = {
             "mode": stats.mode,
             "strategy": self.settings.sync_strategy,
@@ -649,8 +809,12 @@ class SyncEngine:
             "errors": stats.errors,
             "cursor": stats.cursor,
         }
-        self.store.record_pass(payload)
+        if pass_id is None:  # pragma: no cover - run() always opens the record
+            self.store.record_pass(payload)
+        else:
+            self.store.finish_pass(pass_id, payload)
         if stats.complete:
+            self._clear_continuation()
             # The cursor is the pass start time, so anything modified while the
             # pass ran is re-read next time rather than skipped.
             self.store.set_state(STATE_CURSOR, started_at)

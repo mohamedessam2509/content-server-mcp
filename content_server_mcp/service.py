@@ -33,6 +33,7 @@ from .errors import (
     PermissionDenied,
     PermissionUnknown,
     RenditionMissing,
+    VersionHistoryIncomplete,
 )
 from .health import HealthService
 from .models import ChangeRecord, Node, NodeVersion
@@ -515,15 +516,31 @@ class ConnectorService:
         }
 
     def list_versions(self, node_id: int) -> dict[str, Any]:
+        """Version history, oldest first, saying whether it is the whole history.
+
+        A partial listing used to come back looking complete, with ``latest`` taken
+        from its last entry - which, for a listing that stopped early, is an old
+        version presented as the current one. The answer now carries
+        ``versions_complete``, and ``latest`` is only reported when the walk saw
+        everything.
+        """
         self._require_caller()
         self._gate(node_id)
-        versions = self.client.list_versions(node_id)
-        return {
+        history = self.client.list_versions(node_id)
+        payload: dict[str, Any] = {
             "ok": True,
             "node_id": node_id,
-            "versions": [version.to_dict() for version in versions],
-            "latest": versions[-1].version_number if versions else None,
+            "versions": [version.to_dict() for version in history.versions],
+            "latest": history.latest.version_number if history.latest else None,
+            "versions_complete": history.complete,
         }
+        if not history.complete:
+            payload["versions_note"] = (
+                "this history is partial "
+                f"({history.reason or 'the listing stopped before the last page'}), so `latest` "
+                "is not reported: the newest version is not known"
+            )
+        return payload
 
     def list_renditions(self, node_id: int, *, version: int | None = None) -> dict[str, Any]:
         self._require_caller()
@@ -959,12 +976,25 @@ class ConnectorService:
         return renditions[0].rendition_type
 
     def _resolve_version(self, node_id: int, version: int | None) -> int:
+        """The version to act on: the one asked for, or the latest one known to be latest.
+
+        "Latest" is only usable when the history is complete. Taking the last entry of
+        a partial listing would fetch an older version and report it as current, so a
+        partial history raises instead and the caller passes an explicit version.
+        """
         if version is not None and version > 0:
             return version
-        versions = self.client.list_versions(node_id)
-        if not versions:
+        history = self.client.list_versions(node_id)
+        if not history.versions:
             return 0
-        latest: NodeVersion = versions[-1]
+        latest: NodeVersion | None = history.latest
+        if latest is None:
+            raise VersionHistoryIncomplete(
+                f"node {node_id} has more versions than one listing returns "
+                f"({history.reason or 'the listing was truncated'}), so the latest version "
+                "cannot be established; pass `version` explicitly",
+                node_id=node_id,
+            )
         return latest.version_number
 
 

@@ -388,18 +388,22 @@ class HealthService:
         operation (licence expired, module disabled) still answers a node read.
         """
         try:
-            versions = self.client.list_versions(self.settings.sync_roots[0])
+            history = self.client.list_versions(self.settings.sync_roots[0])
         except ConnectorError as exc:
             return Check(
                 name="deep_read",
                 status=DEGRADED,
                 detail=f"version listing failed: {exc.code}: {exc.message}",
             )
+        versions = history.versions
         return Check(
             name="deep_read",
             status=OK,
-            detail=f"version listing returned {len(versions)} entries",
-            data={"version_count": len(versions)},
+            detail=(
+                f"version listing returned {len(versions)} entries"
+                + ("" if history.complete else " (partial listing)")
+            ),
+            data={"version_count": len(versions), "complete": history.complete},
         )
 
 

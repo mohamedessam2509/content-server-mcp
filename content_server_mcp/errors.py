@@ -300,6 +300,26 @@ class IdentityUnresolved(ConnectorError):
         )
 
 
+class VersionHistoryIncomplete(ConnectorError):
+    """A version listing stopped before the end, so "latest" cannot be established.
+
+    A partial history is still useful - it names versions the caller can ask for -
+    but its last entry is not the newest version, and treating it as one fetches an
+    old document version and reports it as current.
+    """
+
+    def __init__(self, message: str, node_id: int | None = None) -> None:
+        super().__init__(
+            code="version_history_incomplete",
+            message=message,
+            hint="Pass an explicit `version` to cs_list_renditions / cs_fetch_rendition, or "
+            "read the history page by page; the connector will not guess which version is "
+            "current from a partial listing.",
+            retryable=False,
+            details={"node_id": node_id} if node_id is not None else {},
+        )
+
+
 class SyncBusy(ConnectorError):
     def __init__(self, message: str = "a sync pass is already running") -> None:
         super().__init__(
