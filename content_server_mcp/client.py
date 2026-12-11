@@ -1000,7 +1000,11 @@ def _page(
             f"{call} answered {len(nodes)} rows for a body that reports total_count={total}",
             details={"call": call, "page": page, "rows": len(nodes), "total_count": total},
         )
-    if page_total is not None and page < page_total and 0 < len(nodes) < limit:
+    # The page size the *server* used, when it says so: a proxy or a release that
+    # caps the page size would otherwise make every page look short (or full) and
+    # the completion arithmetic would be wrong in both directions.
+    effective_limit = info.get("limit") or limit
+    if page_total is not None and page < page_total and 0 < len(nodes) < effective_limit:
         # The server says there are more pages and this one is short: rows are
         # missing from a page that claims to be full.
         raise ProtocolError(
@@ -1043,7 +1047,7 @@ def _page(
         has_more = page * limit < total
         next_page = page + 1 if has_more else None
     elif nodes:
-        has_more = len(nodes) >= limit
+        has_more = len(nodes) >= effective_limit
         next_page = page + 1 if has_more else None
     return SearchPage(
         nodes=nodes, total=total, page=page, limit=limit, has_more=has_more, next_page=next_page

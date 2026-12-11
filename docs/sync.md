@@ -234,3 +234,25 @@ root is reported as stalled:
 
 The request is recorded rather than implied, so an operator can see that a
 reconciliation was asked for and whether it succeeded.
+
+
+## What a delta may write, and where a node really is
+
+* **A search hit is index data.** It may not clear a tombstone, may not overwrite a
+  mirrored row whose `modified_at` is newer, and may not insert a row that predates
+  the window it arrived in (that is most likely a node deleted after it was
+  indexed). Only a live read or a listing writes those.
+* **Scope comes from the parent the server just reported**, not from the mirror's
+  own chain: a node that moved is still stored under its old parent. If the fresh
+  parent is not mirrored, the row is left alone and counted as unverified - unknown
+  scope is neither a deletion nor a scope claim.
+* **A container that is gone takes its mirrored descendants with it.** Tombstoning
+  only the container left documents live and searchable under a parent the mirror
+  no longer had.
+* **`CSM_FULL_RESYNC_INTERVAL_SECONDS` reaches the dispatcher.** A delta window can
+  miss a change, and a walk is the only mechanism that notices; a configured
+  interval nothing reads is not a backstop. A completed walk also clears the
+  per-root failure counters that `sync --reconcile` exists for.
+* **Completion follows the page size the server used**, not the one that was
+  requested: a server that caps `limit` would otherwise make every page look full,
+  or short, and the arithmetic would be wrong in both directions.

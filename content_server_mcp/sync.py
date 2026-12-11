@@ -126,6 +126,25 @@ class SyncEngine:
             "change_seq": self.store.last_seq(),
         }
 
+    def _full_resync_due(self) -> bool:
+        """Whether the periodic full pass is due.
+
+        ``CSM_FULL_RESYNC_INTERVAL_SECONDS`` is the deployment's reconciliation
+        backstop: a delta window can miss a change (index lag, clock skew, an
+        unsupported clause), and a walk is the only mechanism that can notice. A
+        configured interval that nothing reads is not a backstop.
+        """
+        interval = self.settings.full_resync_interval_seconds
+        if interval <= 0:
+            return False
+        last_full = self.store.get_state(STATE_LAST_FULL)
+        age = _age_seconds(last_full)
+        if age is None:
+            # Never completed a full pass: a mirror that has only ever run deltas
+            # needs the walk, and the first pass is full anyway.
+            return bool(self.store.get_state(STATE_CURSOR))
+        return age >= interval
+
     # ---- per-root health and recovery ---------------------------------
 
     def root_failures(self) -> dict[str, dict[str, Any]]:
@@ -218,6 +237,15 @@ class SyncEngine:
                 timeout_seconds=self.settings.sync_writer_lock_seconds
             ):
                 try:
+                    if mode != "full" and self._full_resync_due():
+                        # The configured backstop: a delta cannot be a reconciliation,
+                        # so the interval has to reach the dispatcher or the setting is
+                        # decoration.
+                        logger.info(
+                            "a full resync is due (interval %ss); walking the roots",
+                            self.settings.full_resync_interval_seconds,
+                        )
+                        mode = "full"
                     if self.store.get_state(STATE_RECONCILE) and mode != "full":
                         # A reconciliation was asked for: walk the roots again rather
                         # than advance a cursor nobody can trust.
@@ -326,8 +354,10 @@ class SyncEngine:
                         continue
                     applied.add(node.id)
                     # A search hit is indexed data: it may be older than the node's
-                    # own state, so it may not clear a tombstone.
-                    self._apply(node, stats, revive=False)
+                    # own state, so it may not clear a tombstone, may not overwrite a
+                    # newer mirrored row, and may not insert a row that predates the
+                    # window it arrived in.
+                    self._apply(node, stats, revive=False, index_hit=True, not_before=since)
                     if node.container:
                         touched_containers.add(node.id)
                     if node.modified_at and (newest is None or node.modified_at > newest):
@@ -514,6 +544,7 @@ class SyncEngine:
             if self.store.mark_deleted(node_id, source="verify"):
                 stats.deleted += 1
                 logger.info("tombstoned node %s: the node itself answers 404", node_id)
+            self._tombstone_descendants(node_id, "verify", stats)
             return
         except ConnectorError as exc:
             stats.unverified += 1
@@ -524,7 +555,9 @@ class SyncEngine:
                 exc.message,
             )
             return
-        scope = self.store.in_scope(node.id, self.settings.sync_roots)
+        # The node's own mirrored chain describes where it used to be. Scope is
+        # decided from the parent the server just reported.
+        scope = self.store.in_scope_from(node.parent_id, self.settings.sync_roots)
         if scope is False:
             if self.store.mark_deleted(node_id, source="out-of-scope"):
                 stats.out_of_scope += 1
@@ -533,14 +566,47 @@ class SyncEngine:
                     "removed from the mirror as out of scope",
                     node_id,
                 )
+            self._tombstone_descendants(node_id, "out-of-scope", stats)
+            return
+        if scope is None:
+            # The fresh parent is not in the mirror, so where the node now lives
+            # cannot be decided. Withholding the row would be a deletion claim the
+            # connector cannot support, and re-applying it would assert a scope it
+            # does not know, so the row is left as it is and counted.
+            stats.unverified += 1
+            logger.warning(
+                "node %s moved under a parent that is not mirrored (parent %s); leaving the "
+                "row as it is rather than guessing its scope",
+                node_id,
+                node.parent_id,
+            )
             return
         self._apply(node, stats)
         stats.moved += 1
         logger.info("node %s still exists but is no longer under its mirrored parent", node_id)
 
+    def _tombstone_descendants(self, node_id: int, source: str, stats: SyncStats) -> None:
+        """A container that is gone takes its mirrored children with it.
+
+        Tombstoning only the container left its descendants live and searchable under
+        a parent the mirror no longer had - documents reported as present whose
+        folder is gone.
+        """
+        for child_id in self.store.descendant_ids(node_id):
+            if self.store.mark_deleted(child_id, source=source):
+                stats.deleted += 1
+
     # ---- persistence --------------------------------------------------
 
-    def _apply(self, node: Node, stats: SyncStats, *, revive: bool = True) -> None:
+    def _apply(
+        self,
+        node: Node,
+        stats: SyncStats,
+        *,
+        revive: bool = True,
+        index_hit: bool = False,
+        not_before: str | None = None,
+    ) -> None:
         stats.scanned += 1
         acl = None
         if self.mirror is not None and self.mirror.enabled:
@@ -555,7 +621,14 @@ class SyncEngine:
                 # bound while the error is recorded.
                 stats.errors.append(f"acl for {node.id}: {exc.code}")
                 acl = None
-        outcome = self.store.upsert_node(node, source="sync", acl=acl, revive=revive)
+        outcome = self.store.upsert_node(
+            node,
+            source="sync",
+            acl=acl,
+            revive=revive,
+            index_hit=index_hit,
+            not_before=not_before,
+        )
         if outcome == "added":
             stats.added += 1
         elif outcome == "updated":

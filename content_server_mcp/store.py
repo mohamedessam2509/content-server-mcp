@@ -246,6 +246,8 @@ class Store:
         acl: Sequence[PermissionEntry] | None = None,
         acl_synced_at: str | None = None,
         revive: bool = True,
+        index_hit: bool = False,
+        not_before: str | None = None,
     ) -> str:
         """Insert or update a node. Returns ``added``, ``updated`` or ``unchanged``.
 
@@ -271,6 +273,25 @@ class Store:
                 (node.id,),
             ).fetchone()
             if existing is not None and existing["deleted"] and not revive:
+                return "unchanged"
+            if (
+                existing is not None
+                and index_hit
+                and _is_older(node.modified_at, existing["modified_at"])
+            ):
+                # A search hit is indexed data, so it can describe a node as it was
+                # before a later change. Overwriting the newer mirrored row with it
+                # would move the mirror backwards.
+                return "unchanged"
+            if (
+                existing is None
+                and index_hit
+                and not_before
+                and _is_older(node.modified_at, not_before)
+            ):
+                # An indexed row that predates the window it arrived in describes a
+                # node the mirror has never had - most likely one that was deleted
+                # after it was indexed. Inserting it would resurrect it as live.
                 return "unchanged"
             if existing is None:
                 conn.execute(
@@ -472,6 +493,33 @@ class Store:
             current = int(parent)
         return False
 
+    def in_scope_from(self, parent_id: int | None, roots: Sequence[int]) -> bool | None:
+        """Whether a node whose *current* parent is ``parent_id`` sits under a root.
+
+        The mirrored chain of the node itself is not evidence: a node that moved is
+        still stored under its old parent, so asking about the node answers a
+        question about where it used to be. This walks up from the parent the server
+        just reported.
+        """
+        if parent_id is None:
+            return False
+        return self.in_scope(parent_id, roots)
+
+    def descendant_ids(self, node_id: int) -> tuple[int, ...]:
+        """Every mirrored descendant of a node, depth first."""
+        found: list[int] = []
+        queue: list[int] = [node_id]
+        seen: set[int] = set()
+        while queue:
+            current = queue.pop(0)
+            for child in self.children_ids(current):
+                if child in seen:
+                    continue
+                seen.add(child)
+                found.append(child)
+                queue.append(child)
+        return tuple(found)
+
     def counts(self) -> dict[str, int]:
         row = self._conn.execute(
             "SELECT count(*) AS total, sum(deleted) AS deleted, sum(container) AS containers "
@@ -635,6 +683,18 @@ def _row_to_node_row(row: sqlite3.Row) -> NodeRow:
         acl_synced_at=row["acl_synced_at"],
         synced_at=row["synced_at"],
     )
+
+
+def _is_older(candidate: str | None, reference: str | None) -> bool:
+    """Whether ``candidate`` is a strictly earlier timestamp than ``reference``."""
+    if not candidate or not reference:
+        return False
+    try:
+        left = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
+        right = datetime.fromisoformat(reference.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return left < right
 
 
 def _canonical_binding(binding: dict[str, Any]) -> dict[str, Any]:
