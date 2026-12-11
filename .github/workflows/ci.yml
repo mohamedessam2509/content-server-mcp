@@ -142,10 +142,17 @@ jobs:
           endpoint = "http://127.0.0.1:8000/mcp"
           protocol_version = "2025-03-26"
 
+          # /health is liveness only; /ready is the readiness verdict, and it is the
+          # one that says the mirror and upstream are usable.
           with urlopen("http://127.0.0.1:8000/health", timeout=10) as response:
-              health_endpoint = json.load(response)
-          assert health_endpoint == {"status": "ok"}, health_endpoint
-          print("HTTP /health readiness endpoint returned status=ok", flush=True)
+              live = json.load(response)
+          assert live["status"] == "ok" and live["live"] is True, live
+          print("HTTP /health reports the process live", flush=True)
+
+          with urlopen("http://127.0.0.1:8000/ready", timeout=30) as response:
+              ready = json.load(response)
+          assert ready["ready"] is True, ready
+          print(f"HTTP /ready reports ready ({ready['reason']})", flush=True)
 
           def rpc(request_id, method, params=None, *, notification=False):
               headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
