@@ -200,7 +200,18 @@ connector usable and the mode that can be wrong, so it is fail-closed:
 - a missing ACL entry is a **deny**, never an allow;
 - `see` is required to know a node exists; `see_contents` to list or download a
   rendition (See reveals the item's name, See Contents opens or downloads it);
-- an ACL older than the freshness bound is treated as unknown and **denied**;
+- an ACL older than the freshness bound, or one whose age is unknown, is treated
+  as stale and **denied**;
+- a stale ACL is re-read from Content Server before it is used, and if that read
+  fails the call fails closed rather than reusing the old grant - a revoked grant
+  does not survive a failed refresh;
+- group membership read at startup is a snapshot: once it is past the freshness
+  bound the identity is re-read, and the gate denies if that cannot be done;
+- a tombstoned node's old ACL authorizes nothing;
+- `cs_permissions` is gated like every other node read - an ACL names every
+  member and right on the node, so it is as sensitive as the node itself;
+- `cs_changes` drops change records the identity may not see, and counts them in
+  `filtered_out`;
 - in search results, nodes the identity cannot see are dropped silently and
   counted in `filtered_out`.
 
@@ -241,13 +252,16 @@ deletion, and per-node audit is expensive and usually switched off.
 Three mechanisms, in increasing cost ([docs/sync.md](docs/sync.md)):
 
 1. **Delta** every pass: one *closed* window that starts a little before the
-   stored cursor and ends at the moment the pass began, with every id it returns
-   applied once even where the window overlaps the previous pass. The cursor is
-   the *start time of the pass*, never the newest timestamp seen, so a node
-   modified during the pass is re-read next time. Re-reading a few nodes is cheap;
-   missing one is not. The clause itself is the one unverified piece in the whole
-   connector - see "Not confirmed" above - and a pass that cannot read its answer
-   leaves the cursor exactly where it was.
+   stored cursor and ends at the moment the pass began, run once per configured
+   root and scoped to that root with `OTLocation` so the window cannot drag in
+   nodes from outside the mirrored subtree. Every id it returns is applied once
+   even where the window overlaps the previous pass. The cursor is the *start
+   time of the pass*, never the newest timestamp seen, so a node modified during
+   the pass is re-read next time. Re-reading a few nodes is cheap; missing one is
+   not. The clause itself is the one unverified piece in the whole connector -
+   see "Not confirmed" above - and a pass that cannot read its answer leaves the
+   cursor exactly where it was. An empty page that claims more pages is treated
+   the same way: a truncated answer is not "nothing changed".
 2. **Targeted deletion check**: Content Server bumps a container's modify date
    when a child is added or removed, so every container touched by the delta is
    re-listed once and children that are missing are checked one by one. Bounded by
@@ -267,12 +281,20 @@ Two rules matter more than any of them:
   for hidden objects, because it moved outside the synced roots, or because this
   identity may no longer see it. So listings ask for hidden objects
   (`show_hidden=true`), and a missing child is confirmed by reading the node
-  itself: a 404 tombstones it, a node that still reads is re-applied as moved, and
-  a read that fails any other way is counted as unverified and left in the mirror.
-  `cs_sync_now` reports `deleted`, `moved` and `unverified` separately.
+  itself: an *authoritative* 404 tombstones it, a node that still reads is
+  re-applied as moved (or removed as out of scope when it has left every
+  configured root), and a read that fails any other way is counted as unverified
+  and left in the mirror. An authoritative 404 is one that carries Content
+  Server's own JSON error body; a bare or HTML 404 is what a proxy in front of it
+  returns for a path it does not route, so it is counted as unverified instead of
+  deleting a document that is still there.
+  `cs_sync_now` reports `deleted`, `moved`, `out_of_scope` and `unverified`
+  separately.
 
-Agents can follow changes cheaply with `cs_changes` and the `last_seq` from the
-previous answer.
+Agents can follow changes cheaply with `cs_changes`. Poll with the `last_seq` from
+the previous answer: it is the last sequence that page actually scanned, not the
+newest sequence in the log, and `has_more` says whether more remain. The newest
+sequence is reported separately as `global_last_seq`.
 
 ## Health
 
@@ -430,14 +452,22 @@ them.
    [docs/live-instance-checklist.md](docs/live-instance-checklist.md) lists, in
    order, the calls to confirm first and what a mismatch means. Each one is a
    single `curl` and, at most, a one-line change.
-2. **The delta sync's date clause is the one thing not in the 26.4 document.**
-   The specification shows `where` as an LQL clause (its own example is
-   `test or OTSubType: 189`) and `OTLocation` appears in it, but no modified-date
-   region does. The default follows OpenText's LQL form
-   (`{OTModifyDate:(QLRANGE "YYYYMMDD ~ YYYYMMDD")}`) and is overridable with
-   `CSM_SYNC_DELTA_WHERE`. If it does not filter on your release the pass records
-   the error and keeps the cursor, so the mirror reports itself stale instead of
-   silently claiming to be current.
+2. **The delta window is best-effort, not a guarantee.** The date clause is the
+   one thing not in the 26.4 document: the specification shows `where` as an LQL
+   clause (its own example is `test or OTSubType: 189`) and `OTLocation` appears
+   in it, but no modified-date region does. The default follows OpenText's LQL
+   form (`{OTModifyDate:(QLRANGE "YYYYMMDD ~ YYYYMMDD")}`) and is overridable with
+   `CSM_SYNC_DELTA_WHERE`. Until a live instance proves that the clause filters
+   (see [docs/live-instance-checklist.md](docs/live-instance-checklist.md)), treat
+   incremental sync as best-effort: the window is bounded by calendar dates and
+   the cursor is the client's own clock, so index lag, clock skew or a day
+   boundary can leave a change behind the next window's lower bound. It also
+   cannot guarantee coverage of a list that shifts between pages. What a deployer
+   must do: keep an overlap sized for the index lag you observe, and run a
+   scheduled full pass (`CSM_FULL_RESYNC_INTERVAL_SECONDS`) as the reconciliation
+   that a delta cannot be. If the clause does not filter on your release, the pass
+   records the error and keeps the cursor, so the mirror reports itself stale
+   instead of silently claiming to be current.
 3. **Mirror mode needs member ids on 26.4.** An ACL entry carries `right_id` and
    no name, so `CSM_IDENTITY_USER` alone cannot match an entry. Set
    `CSM_IDENTITY_ID` (and `CSM_IDENTITY_GROUP_IDS`, or `CSM_IDENTITY_GROUPS`
@@ -456,6 +486,33 @@ them.
    backend would be worse than shipping one that works.
 8. **Sync is single-writer.** One pass at a time per process; a second pass gets
    `sync_busy` rather than corrupting the cursor.
+9. **One process identity, no per-caller binding.** The server authenticates to
+   Content Server with one credential and, in mirror mode, evaluates the ACLs of
+   one named identity. There is no caller authentication on the MCP surface and no
+   caller-to-Content-Server binding anywhere in the request path: every session it
+   accepts is that same identity. That is the right trust model for stdio, where
+   the client that launched the process is the only caller. It is not a trust
+   model for a shared listener, so **the connector refuses to serve HTTP on a
+   non-loopback address** unless `--allow-shared` is passed, and it logs a warning
+   naming the shared identity whenever HTTP is used at all. What a deployer must
+   do: keep it to one trusted caller (private stdio, or loopback HTTP for one local
+   operator). If several people or agents must share it, put authenticated
+   per-principal isolation in front of it - a separate process and credential per
+   principal is the simplest such isolation - and only then pass `--allow-shared`.
+   Do not treat `--allow-shared` as making the connector multi-tenant: it does
+   not.
+10. **The local mirror cannot guarantee current access.** `cs_local_search`,
+    `cs_changes` and the mirrored ACLs describe the repository as of the last sync,
+    not as it is now. A document the mirror shows may have been deleted, moved out
+    of the roots, or had its permissions revoked upstream since; a document it does
+    not show may have just been created. Mirror mode narrows this with a freshness
+    bound and a live ACL re-read before a gated read, but the row set itself is
+    still a snapshot. What a deployer must do: use the mirror for discovery, not as
+    an authority on current access - open anything that matters through
+    `cs_get_node` / `cs_search`, which are live, and keep `CSM_SYNC_LAG_*` tight
+    enough that health reports the mirror as degraded before its staleness
+    matters. Where current access is a requirement, use `passthrough`, which has
+    no local copy to go stale.
 
 ## Tests
 

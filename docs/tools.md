@@ -93,11 +93,15 @@ first type the rendition list reports is used, with `rendition_type_source`
 saying so; nothing defaults to `pdf`.
 
 A version without that rendition is `rendition_missing` (not `not_found`): 26.4
-answers an absent rendition with a generic 500 and no 404, so the connector reads
-that 500 as "no such rendition" and leaves 502/503/504 as `upstream_unavailable`.
+answers an absent rendition with a generic 500 and no 404. A 500 alone does not
+prove absence, so the connector confirms it against the rendition list - the type
+must be missing from a listing it could actually read - and otherwise leaves the
+upstream error as `upstream_unavailable`. 502/503/504 are always an outage.
 Refuses a body above `CSM_RENDITION_MAX_BYTES` and a mime type outside
 `CSM_RENDITION_MIME_ALLOWLIST` with `capability_unsupported` - a cap that is
-enforced mid-stream, so a lying `Content-Length` does not help.
+enforced mid-stream, so a lying `Content-Length` does not help. The allowlist is
+an exact match, and a download that carries no `Content-Type` is refused rather
+than waved through, because "the server did not say" is not a permitted type.
 
 ## `cs_permissions`
 
@@ -105,6 +109,11 @@ enforced mid-stream, so a lying `Content-Length` does not help.
 `acl_synced_at`) and, in mirror mode, `effective_rights` for the acting identity.
 In passthrough mode `effective_rights` is `null` with a note, because upstream
 decides and a local guess would be misleading.
+
+In mirror mode this call is gated like any other node read: an ACL names every
+member and every right on the node, so reading the ACL of a node the identity may
+not see would disclose the node's whole access list. A node the identity cannot
+see comes back as `permission_denied`, not as its entries.
 
 ## `cs_audit`
 
@@ -123,8 +132,16 @@ advisory.
 ## `cs_changes`
 
 `since_seq`, `limit` → `changes[]` (`seq`, `node_id`, `kind` = `added` |
-`updated` | `deleted`, `at`, `source`), `count`, `last_seq`. Poll with the
-`last_seq` from the previous answer.
+`updated` | `deleted`, `at`, `source`), `count`, `filtered_out`, `last_seq`,
+`has_more`, `global_last_seq`.
+
+Poll with the `last_seq` from the previous answer: it is the last sequence this
+page actually scanned, not the newest sequence in the log, so the next poll
+starts where this one stopped. `has_more` says whether more remain and
+`global_last_seq` reports the newest sequence separately. In mirror mode records
+for nodes the acting identity may not see are left out and counted in
+`filtered_out`; a removal notice is only emitted for a node the identity could
+have been shown.
 
 ## `cs_sync_status`
 

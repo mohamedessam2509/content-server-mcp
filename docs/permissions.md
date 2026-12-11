@@ -181,6 +181,31 @@ carried through in `cs_permissions` but is not needed by a read-only connector.
   extra rows. That is a server-side setting; the connector neither reads nor
   changes it, and it does not weaken the connector's own gate.
 
+## One identity per process
+
+Neither mode binds a *caller* to a Content Server identity. The process
+authenticates with one credential; in mirror mode it also evaluates one named
+identity's ACLs. Every session the MCP server accepts is served as that same
+identity, and there is no caller authentication on the MCP surface to change that.
+
+- **stdio** is the intended shape: the client that launched the process is the
+  only caller, so "one process identity" and "one caller" are the same thing.
+- **HTTP** is refused on a non-loopback address unless `--allow-shared` is passed,
+  and every HTTP start logs a warning naming the identity that all sessions share.
+  `--allow-shared` is for an operator who has put authenticated per-principal
+  isolation in front of the connector; it does not make the connector itself
+  multi-tenant, and no code path in this repository distinguishes one caller from
+  another.
+- Serving several principals from one process safely would need, at minimum, a
+  caller-to-identity binding established at session start, a credential (or
+  upstream impersonation) per principal for the live reads, and a mirror keyed by
+  principal. None of that exists here, so the honest answer is one principal per
+  process.
+
+A second consequence: `cs_permissions` and `cs_changes` are gated exactly like the
+rest of the tools. An ACL lists every member and right on a node, and the change
+log names nodes the caller may not see, so neither is readable without the gate.
+
 ## Testing this
 
 `tests/test_permissions.py` covers the evaluation matrix (group, user, public,

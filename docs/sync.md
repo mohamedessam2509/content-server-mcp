@@ -83,11 +83,39 @@ poll cheaply:
 ```json
 {"ok": true,
  "changes": [{"seq": 41, "node_id": 3004, "kind": "deleted", "at": "2026-12-11T05:10:22+00:00", "source": "delta"}],
- "last_seq": 41}
+ "count": 1,
+ "filtered_out": 0,
+ "last_seq": 41,
+ "has_more": false,
+ "global_last_seq": 41}
 ```
 
-`source` says which mechanism produced the row (`sync`, `delta`, `full`), which is
-what you want when a deletion looks surprising.
+`last_seq` is the last sequence this page scanned, not the newest sequence in the
+log: polling with a global high-water mark would skip everything written between
+the end of the page and that mark. `has_more` says whether more rows remain, and
+`global_last_seq` carries the newest sequence for anyone who needs it.
+
+`source` says which mechanism produced the row (`sync`, `verify`, `out-of-scope`,
+`full`), which is what you want when a deletion looks surprising. `out-of-scope`
+means the node still exists but has left every configured root, so it was removed
+from the mirror rather than deleted upstream.
+
+## What a delta cannot promise
+
+The delta is best-effort until a live instance proves the date clause filters (see
+[README "Honest limits"](../README.md#honest-limits)). It sends one bounded
+window per configured root, scoped with `OTLocation` so the window cannot return
+nodes from outside the mirrored subtree, and a per-pass id set stops a node that
+shifts between pages from being applied twice. What it does not do is guarantee
+that every change is seen: the bounds are calendar dates and the cursor is the
+client's own clock, so index lag, clock skew or a day boundary can leave a change
+behind the next window's lower bound. The overlap exists for that, sized by
+`CSM_SYNC_DELTA_OVERLAP_SECONDS`, and a scheduled full pass
+(`CSM_FULL_RESYNC_INTERVAL_SECONDS`) is the reconciliation that a delta cannot be.
+
+A page that comes back empty while the server says more pages follow marks the
+pass incomplete and leaves the cursor where it was. A truncated answer is not
+"nothing changed".
 
 ## Running it
 
