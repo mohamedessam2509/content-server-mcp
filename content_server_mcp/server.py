@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -106,8 +107,40 @@ def build_server(service: ConnectorService) -> MCPServer:
 
     @server.custom_route("/ready", methods=["GET"])  # type: ignore[untyped-decorator]
     async def http_ready(_request: Request) -> JSONResponse:
-        """Readiness: 200 only when every health check passed, 503 otherwise."""
-        verdict = service.readiness()
+        """Readiness: 200 only when every health check passed, 503 otherwise.
+
+        A probe always gets an answer it can act on. Readiness can fail before there
+        is a verdict at all - per-caller identity and a probe that carried no ticket,
+        for instance - and an exception escaping a custom route becomes an unhandled
+        500 with a traceback, which tells an orchestrator neither what is wrong nor
+        whether the process should be restarted. Both cases answer 503 with the
+        reason, in the same shape a normal verdict uses.
+        """
+        try:
+            verdict = service.readiness()
+        except ConnectorError as exc:
+            logger.info("readiness probe refused: %s: %s", exc.code, exc.message)
+            return JSONResponse(
+                {
+                    "ready": False,
+                    "status": "down",
+                    "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "reason": f"{exc.code}: {exc.message}",
+                    "error": exc.to_dict(),
+                },
+                status_code=503,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.exception("readiness probe failed")
+            return JSONResponse(
+                {
+                    "ready": False,
+                    "status": "down",
+                    "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "reason": f"{type(exc).__name__}: {exc}",
+                },
+                status_code=503,
+            )
         return JSONResponse(verdict, status_code=200 if verdict["ready"] else 503)
 
     # ---- search -------------------------------------------------------

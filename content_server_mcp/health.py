@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from . import __version__
+from .caller import caller_cache_namespace
 from .client import ContentServerClient
 from .config import Settings
 from .errors import ConnectorError
@@ -50,6 +51,11 @@ EXIT_CODES = {OK: 0, DEGRADED: 1, DOWN: 2, UNKNOWN: 2}
 # few seconds by an orchestrator, and each check costs an upstream round trip, so
 # the answer is cached for a moment rather than recomputed per probe.
 READINESS_CACHE_SECONDS = 5.0
+
+# How many callers' verdicts are held at once in per-caller mode. The cache is keyed
+# by caller, and callers arrive from outside, so it is bounded rather than left to
+# grow with the number of tickets the listener has ever seen.
+READINESS_CACHE_MAX_CALLERS = 64
 
 
 @dataclass
@@ -86,7 +92,10 @@ class HealthService:
         self.sync = sync
         self.mirror = mirror
         self.metrics = metrics or client.transport.metrics
-        self._readiness: tuple[float, dict[str, Any]] | None = None
+        # One verdict per caller: a verdict computed with one caller's credential says
+        # nothing about another's, so the key is the caller's cache namespace (``None``
+        # for a single-identity deployment, which has exactly one).
+        self._readiness: dict[str | None, tuple[float, dict[str, Any]]] = {}
 
     def check(self, *, deep: bool = False) -> dict[str, Any]:
         checks: list[Check] = []
@@ -198,10 +207,18 @@ class HealthService:
 
         It is cached briefly: an orchestrator polls it every few seconds and every
         computation is an upstream round trip.
+
+        The cache is per caller, not per process. Readiness is computed with the
+        credential of the request that asked, so a single process-wide entry let one
+        caller's probe answer another's: with per-caller identity on, caller B was
+        handed a verdict computed from caller A's ticket - a readiness claim about
+        somebody else's access. A keyed cache keeps the saving and removes the leak.
         """
         now = time.monotonic()
-        if self._readiness is not None and now - self._readiness[0] < READINESS_CACHE_SECONDS:
-            return self._readiness[1]
+        key = caller_cache_namespace() if self.settings.per_caller_identity else None
+        cached = self._readiness.get(key)
+        if cached is not None and now - cached[0] < READINESS_CACHE_SECONDS:
+            return cached[1]
         report = self.check(deep=False)
         failing = [check for check in report["checks"] if check["status"] != OK]
         verdict: dict[str, Any] = {
@@ -213,12 +230,20 @@ class HealthService:
                 or "every check passed"
             ),
         }
-        self._readiness = (now, verdict)
+        self._remember_readiness(key, now, verdict)
         return verdict
 
     def invalidate_readiness(self) -> None:
-        """Drop the cached readiness verdict after something changed it."""
-        self._readiness = None
+        """Drop every cached readiness verdict after something changed them."""
+        self._readiness.clear()
+
+    def _remember_readiness(self, key: str | None, now: float, verdict: dict[str, Any]) -> None:
+        self._readiness[key] = (now, verdict)
+        while len(self._readiness) > READINESS_CACHE_MAX_CALLERS:
+            oldest = min(self._readiness, key=lambda item: self._readiness[item][0])
+            if oldest == key:
+                break
+            self._readiness.pop(oldest, None)
 
     # ---- individual checks --------------------------------------------
 

@@ -144,14 +144,14 @@ def test_ok_is_false_when_the_connector_is_degraded(service: Any) -> None:
 
 def test_readiness_is_its_own_verdict(service: Any) -> None:
     """Readiness answers "can this be trusted now", not "is the process up"."""
-    service.health.readiness.__self__._readiness = None
+    service.health.invalidate_readiness()
     verdict = service.readiness()
     assert verdict["ready"] is False
     assert verdict["status"] == "degraded"
     assert "sync_lag" in verdict["reason"] or "mirror" in verdict["reason"]
 
     service.sync.run(mode="full")
-    service.health._readiness = None
+    service.health.invalidate_readiness()
     ready = service.readiness()
     assert ready["ready"] is True
     assert ready["status"] == "ok"
@@ -160,7 +160,7 @@ def test_readiness_is_its_own_verdict(service: Any) -> None:
 
 def test_readiness_is_cached_briefly(service: Any, monkeypatch: Any) -> None:
     """An orchestrator polls every few seconds; each check is an upstream call."""
-    service.health._readiness = None
+    service.health.invalidate_readiness()
     service.readiness()
     calls: list[int] = []
     original = service.health.check

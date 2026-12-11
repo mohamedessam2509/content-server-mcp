@@ -685,14 +685,31 @@ def _row_to_node_row(row: sqlite3.Row) -> NodeRow:
     )
 
 
+def parse_timestamp(raw: str | None) -> datetime | None:
+    """One timestamp, always timezone-aware, or ``None`` when it cannot be read.
+
+    Content Server timestamps arrive in both shapes - some carry an offset, some do
+    not - and Python refuses to order a naive datetime against an aware one: the
+    comparison raises ``TypeError``, which in the middle of a sync pass ends the pass
+    rather than ordering two rows. A timestamp with no offset is read as UTC, which
+    is what the server means by it.
+    """
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 def _is_older(candidate: str | None, reference: str | None) -> bool:
     """Whether ``candidate`` is a strictly earlier timestamp than ``reference``."""
-    if not candidate or not reference:
-        return False
-    try:
-        left = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
-        right = datetime.fromisoformat(reference.replace("Z", "+00:00"))
-    except ValueError:
+    left = parse_timestamp(candidate)
+    right = parse_timestamp(reference)
+    if left is None or right is None:
         return False
     return left < right
 

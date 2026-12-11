@@ -189,19 +189,7 @@ class PermissionMirror:
         entry names a member - a person or a group - which is information about
         them, not about the node.
         """
-        if not self.identity.user:
-            return ()
-        subjects = set(self.subjects())
-        subject_ids = self.subject_ids()
-        kept: list[PermissionEntry] = []
-        for entry in entries:
-            kind = entry.kind.lower()
-            name = entry.name.lower()
-            public = kind in PUBLIC_KINDS or name in PUBLIC_KINDS
-            by_id = entry.right_id is not None and entry.right_id in subject_ids
-            if public or by_id or name in subjects:
-                kept.append(entry)
-        return tuple(kept)
+        return entries_for_identity(entries, self.identity)
 
     def decide(
         self,
@@ -313,6 +301,55 @@ class PermissionMirror:
             else:
                 logger.debug("filtered node %s: %s", node.id, decision.reason)
         return tuple(kept)
+
+
+def subjects_of(identity: Identity) -> tuple[str, ...]:
+    """The names an ACL entry can match for one identity."""
+    if not identity.user:
+        return ()
+    names = [identity.user.lower()]
+    names.extend(group.lower() for group in identity.groups)
+    return tuple(dict.fromkeys(names))
+
+
+def subject_ids_of(identity: Identity) -> frozenset[int]:
+    """The member ids an ACL entry can match for one identity."""
+    ids: set[int] = set()
+    if identity.user_id is not None:
+        ids.add(identity.user_id)
+    ids.update(identity.group_ids)
+    return frozenset(ids)
+
+
+def entries_for_identity(
+    entries: Iterable[PermissionEntry], identity: Identity
+) -> tuple[PermissionEntry, ...]:
+    """The entries that apply to one identity: its own grants and public ones.
+
+    This is the safe answer to "why can I see this": it says what the identity was
+    granted without listing every other member of the node. An ACL entry names a
+    member - a person or a group - which is information about them, not about the
+    node.
+
+    It takes the identity as an argument because the identity that answers "what may
+    this caller do" is not always the process's configured one: with per-caller
+    identity the caller is whoever the request's ticket belongs to, and evaluating
+    the configured identity's entries instead would answer a question about somebody
+    else.
+    """
+    if not identity.user:
+        return ()
+    subjects = set(subjects_of(identity))
+    subject_ids = subject_ids_of(identity)
+    kept: list[PermissionEntry] = []
+    for entry in entries:
+        kind = entry.kind.lower()
+        name = entry.name.lower()
+        public = kind in PUBLIC_KINDS or name in PUBLIC_KINDS
+        by_id = entry.right_id is not None and entry.right_id in subject_ids
+        if public or by_id or name in subjects:
+            kept.append(entry)
+    return tuple(kept)
 
 
 def acl_age_seconds(synced_at: str | None, *, now: datetime | None = None) -> float | None:

@@ -17,7 +17,9 @@ import logging
 import threading
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -33,12 +35,26 @@ from .errors import (
 )
 from .health import HealthService
 from .models import ChangeRecord, Node, NodeVersion
-from .permissions import SEE, SEE_CONTENTS, PermissionMirror, acl_age_seconds
+from .permissions import SEE, SEE_CONTENTS, PermissionMirror, acl_age_seconds, entries_for_identity
 from .store import Store
 from .sync import SyncEngine
 from .transport import Transport
 
 logger = logging.getLogger(__name__)
+
+# One in-flight ACL refresh per node needs one lock per node, and a caller chooses
+# which nodes to name, so the registry of locks has to be bounded: an unbounded dict
+# is memory a caller controls. A lock in use is never dropped; idle ones are evicted
+# once the registry passes this size.
+REFRESH_LOCK_CAP = 256
+
+
+@dataclass
+class _NodeLock:
+    """One node's refresh lock plus how many threads are using or waiting for it."""
+
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    users: int = 0
 
 
 class ConnectorService:
@@ -63,7 +79,7 @@ class ConnectorService:
         # cooldown that keeps denying, and a budget so a caller cannot turn "this
         # ACL is stale" into a refresh storm against Content Server.
         self._refresh_guard = threading.Lock()
-        self._refresh_locks: dict[int, threading.Lock] = {}
+        self._refresh_locks: dict[int, _NodeLock] = {}
         self._refresh_failures: dict[int, tuple[float, str]] = {}
         self._refresh_attempts: deque[float] = deque()
         self._identity_lock = threading.Lock()
@@ -197,9 +213,13 @@ class ConnectorService:
           force one refresh per node; ``CSM_ACL_REFRESH_BUDGET_PER_MINUTE`` caps the
           upstream reads per minute, after which the gate denies rather than queueing
           more work.
+
+        The bookkeeping both limits need is bounded too. A lock per node and a
+        failure record per node are both keyed by an id the caller chose, so neither
+        may accumulate without limit: locks are evicted once idle and the registry is
+        over its cap, and a cooldown record is dropped when it expires.
         """
-        lock = self._node_refresh_lock(node_id)
-        with lock:
+        with self._node_refresh(node_id):
             # Another caller may have refreshed it while this one waited.
             entries_now, synced_now = self.store.get_acl(node_id)
             age_now = acl_age_seconds(synced_now)
@@ -240,29 +260,62 @@ class ConnectorService:
             self.store.set_acl(node_id, fresh)
             return fresh, 0.0
 
-    def _node_refresh_lock(self, node_id: int) -> threading.Lock:
+    @contextmanager
+    def _node_refresh(self, node_id: int) -> Iterator[None]:
+        """Hold one node's refresh lock, keeping the registry of locks bounded."""
         with self._refresh_guard:
-            lock = self._refresh_locks.get(node_id)
-            if lock is None:
-                lock = threading.Lock()
-                self._refresh_locks[node_id] = lock
-            return lock
+            entry = self._refresh_locks.get(node_id)
+            if entry is None:
+                entry = _NodeLock()
+                self._refresh_locks[node_id] = entry
+            entry.users += 1
+        try:
+            with entry.lock:
+                yield
+        finally:
+            with self._refresh_guard:
+                entry.users -= 1
+                if entry.users == 0:
+                    self._prune_refresh_locks_locked()
+
+    def _prune_refresh_locks_locked(self) -> None:
+        """Drop idle per-node locks once the registry is over its cap."""
+        while len(self._refresh_locks) > REFRESH_LOCK_CAP:
+            idle = [node_id for node_id, entry in self._refresh_locks.items() if entry.users == 0]
+            if not idle:
+                return
+            self._refresh_locks.pop(idle[0], None)
 
     def _cooldown_remaining(self, node_id: int) -> float | None:
+        now = time.monotonic()
         with self._refresh_guard:
             failure = self._refresh_failures.get(node_id)
+            if failure is not None and failure[0] <= now:
+                # Expired: drop it rather than leave one record per node a caller named.
+                self._refresh_failures.pop(node_id, None)
+                failure = None
         if failure is None:
             return None
         until, _code = failure
-        remaining = until - time.monotonic()
+        remaining = until - now
         return remaining if remaining > 0 else None
 
     def _record_refresh_failure(self, node_id: int, code: str) -> None:
+        now = time.monotonic()
         with self._refresh_guard:
+            self._prune_refresh_failures_locked(now)
             self._refresh_failures[node_id] = (
-                time.monotonic() + self.settings.acl_refresh_cooldown_seconds,
+                now + self.settings.acl_refresh_cooldown_seconds,
                 code,
             )
+
+    def _prune_refresh_failures_locked(self, now: float) -> None:
+        """Forget cooldown records that have expired; they deny nothing any more."""
+        expired = [
+            node_id for node_id, (until, _code) in self._refresh_failures.items() if until <= now
+        ]
+        for node_id in expired:
+            self._refresh_failures.pop(node_id, None)
 
     def _clear_refresh_failure(self, node_id: int) -> None:
         with self._refresh_guard:
@@ -459,6 +512,42 @@ class ConnectorService:
             payload["rendition_type_source"] = "rendition list (no type was requested)"
         return payload
 
+    def _acting_identity(self) -> tuple[Identity | None, str, str | None]:
+        """Whose permissions a report describes: the caller's, or the configured one.
+
+        In per-caller mode the process holds no identity of its own. The request's
+        ticket is the caller, and the configured identity describes nobody: reporting
+        it answered "what may this caller do" by evaluating the configured
+        principal's ACL entries, which is the same class of mistake as serving one
+        caller another caller's rows. So the caller is resolved from the upstream
+        session, and when that cannot be established the local evaluation is left out
+        rather than guessed.
+
+        Returns ``(identity, source, problem)``; ``identity`` is ``None`` only when it
+        could not be established, and ``problem`` then says why.
+        """
+        if not self.settings.per_caller_identity:
+            return self.settings.identity, "configured", None
+        try:
+            me = self.client.whoami()
+        except ConnectorError as exc:
+            return None, "unresolved", f"the caller's identity could not be read ({exc.code})"
+        user = (me.get("user") or "").strip()
+        if not user:
+            return None, "unresolved", "the upstream session did not name the caller"
+        return (
+            Identity(
+                user=user,
+                groups=tuple(me.get("groups") or ()),
+                display_name=me.get("display_name"),
+                user_id=me.get("id"),
+                group_ids=tuple(me.get("group_ids") or ()),
+                groups_complete=bool(me.get("groups_complete", False)),
+            ),
+            "caller",
+            None,
+        )
+
     def permissions(self, node_id: int) -> dict[str, Any]:
         """What the acting identity may do on a node, without handing out the ACL.
 
@@ -480,6 +569,12 @@ class ConnectorService:
           a permission state that may be hours old as if it were current, and
           falling back to it when the read fails would be worse: a failed read is
           not evidence that the old grants still stand.
+        * **The identity is the caller's.** With per-caller identity the report
+          describes whoever this request's ticket belongs to, resolved from the
+          upstream session, and the entries it shows are that identity's own. When
+          the caller cannot be resolved the access list is omitted instead of being
+          filtered for the configured principal, which would name the wrong person's
+          grants.
         """
         self._require_caller()
         self._gate(node_id)
@@ -518,12 +613,14 @@ class ConnectorService:
         # in use, so the only honest answer is a live read.
         entries = self.client.get_permissions(node_id)
         self.store.set_acl(node_id, entries)
+        identity, identity_source, problem = self._acting_identity()
         payload = {
             "ok": True,
             "node_id": node_id,
-            "identity": self.settings.identity.to_dict(),
+            "identity": identity.to_dict() if identity is not None else None,
+            "identity_source": identity_source,
             "permission_mode": self.settings.permission_mode,
-            "entries": [entry.to_dict() for entry in entries],
+            "entries": [],
             "acl_synced_at": self.store.get_acl(node_id)[1],
             "source": "upstream",
             "acl_scope": "full" if raw_allowed else "identity",
@@ -536,20 +633,25 @@ class ConnectorService:
                 "authenticated identity, so no local evaluation is reported"
             ),
         }
-        if not raw_allowed:
-            scoped = self._entries_for_identity(entries)
-            payload["entries"] = [entry.to_dict() for entry in scoped]
+        if raw_allowed:
+            payload["entries"] = [entry.to_dict() for entry in entries]
+            return payload
+        if identity is None:
+            # No established identity means no entry can be shown as "yours": any
+            # list here would be some other principal's grants.
+            payload["acl_scope"] = "omitted"
             payload["acl_note"] = (
-                "entries are the grants that apply to the acting identity; the node's "
-                "whole access list is operator-only (CSM_EXPOSE_RAW_ACL)"
+                f"{problem}; the node's access list is omitted because the acting "
+                "identity could not be established, so no entry can be attributed to it"
             )
+            return payload
+        scoped = entries_for_identity(entries, identity)
+        payload["entries"] = [entry.to_dict() for entry in scoped]
+        payload["acl_note"] = (
+            "entries are the grants that apply to the acting identity; the node's "
+            "whole access list is operator-only (CSM_EXPOSE_RAW_ACL)"
+        )
         return payload
-
-    def _entries_for_identity(self, entries: Sequence[Any]) -> tuple[Any, ...]:
-        """Which entries apply to the acting identity in passthrough mode."""
-        if self.mirror.identity.user:
-            return self.mirror.entries_for(entries)
-        return ()
 
     def _holds(self, node_id: int, right: str) -> bool:
         """Whether the acting identity holds ``right``, without raising."""
