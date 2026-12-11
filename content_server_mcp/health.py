@@ -1,0 +1,285 @@
+"""Connector health.
+
+An agent that cannot tell "the repository is empty" from "the connector is
+broken" will confidently tell a user there is nothing there. That is the failure
+mode this module exists to prevent, so health is a first-class MCP tool and
+resource rather than a log line.
+
+The report is deliberately about *the connector's* ability to answer, with each
+check named and independently judged:
+
+======================  ==========================================================
+``upstream``            can we reach Content Server and read one node right now
+``auth``                is the acting credential accepted
+``sync_lag``            how stale is the mirror compared to the configured bounds
+``mirror``              does the mirror have content, and did the last pass finish
+``upstream_errors``     is the recent error rate normal or degrading
+======================  ==========================================================
+
+``status`` is ``ok``, ``degraded`` or ``down``. ``down`` means "do not trust a
+negative answer from this connector"; ``degraded`` means "answers may be stale".
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+from . import __version__
+from .client import ContentServerClient
+from .config import Settings
+from .errors import ConnectorError
+from .permissions import PermissionMirror
+from .store import Store
+from .sync import SyncEngine
+from .transport import Metrics
+
+logger = logging.getLogger(__name__)
+
+OK = "ok"
+DEGRADED = "degraded"
+DOWN = "down"
+UNKNOWN = "unknown"
+
+EXIT_CODES = {OK: 0, DEGRADED: 1, DOWN: 2, UNKNOWN: 2}
+
+
+@dataclass
+class Check:
+    name: str
+    status: str
+    detail: str
+    latency_ms: float | None = None
+    data: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"name": self.name, "status": self.status, "detail": self.detail}
+        if self.latency_ms is not None:
+            payload["latency_ms"] = round(self.latency_ms, 1)
+        if self.data:
+            payload["data"] = self.data
+        return payload
+
+
+class HealthService:
+    def __init__(
+        self,
+        settings: Settings,
+        client: ContentServerClient,
+        store: Store,
+        sync: SyncEngine,
+        *,
+        mirror: PermissionMirror | None = None,
+        metrics: Metrics | None = None,
+    ) -> None:
+        self.settings = settings
+        self.client = client
+        self.store = store
+        self.sync = sync
+        self.mirror = mirror
+        self.metrics = metrics or client.transport.metrics
+
+    def check(self, *, deep: bool = False) -> dict[str, Any]:
+        checks: list[Check] = []
+        upstream_status = OK
+
+        probe: dict[str, Any] = {}
+        latency_ms: float | None = None
+        try:
+            probe = self.client.ping()
+            latency_ms = self.client.transport.metrics.snapshot()["latency_ms"].get("last")
+            checks.append(
+                Check(
+                    name="upstream",
+                    status=OK,
+                    detail=f"read node {probe['probe_node_id']} ({probe['probe_node_name']})",
+                    latency_ms=latency_ms,
+                    data={"base_url": self.settings.base_url},
+                )
+            )
+            checks.append(
+                Check(
+                    name="auth",
+                    status=OK,
+                    detail=f"{self.settings.auth_mode} authentication accepted",
+                )
+            )
+        except ConnectorError as exc:
+            upstream_status = DOWN
+            checks.append(
+                Check(
+                    name="upstream",
+                    status=DOWN,
+                    detail=f"{exc.code}: {exc.message}",
+                    data={"base_url": self.settings.base_url, "hint": exc.hint or ""},
+                )
+            )
+            auth_related = exc.code in {
+                "upstream_auth_failed",
+                "identity_unresolved",
+                "config_error",
+            }
+            checks.append(
+                Check(
+                    name="auth",
+                    status=DOWN if auth_related else UNKNOWN,
+                    detail=(
+                        f"{exc.code}: {exc.message}"
+                        if auth_related
+                        else "not determined: upstream is unreachable"
+                    ),
+                )
+            )
+
+        checks.append(self._sync_lag_check())
+        checks.append(self._mirror_check())
+        checks.append(self._error_rate_check())
+
+        status = _overall(checks)
+        if deep and upstream_status == OK:
+            checks.append(self._deep_check())
+
+        report: dict[str, Any] = {
+            "status": status,
+            "exit_code": EXIT_CODES[status],
+            "connector_version": __version__,
+            "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "checks": [check.to_dict() for check in checks],
+            "connector": {
+                "base_url": self.settings.base_url,
+                "auth_mode": self.settings.auth_mode,
+                "permission_mode": self.settings.permission_mode,
+                "identity": self.settings.identity.to_dict(),
+                "read_only": True,
+            },
+            "sync": self.sync.status(),
+            "transport": self.metrics.snapshot(),
+        }
+        return report
+
+    # ---- individual checks --------------------------------------------
+
+    def _sync_lag_check(self) -> Check:
+        status = self.sync.status()
+        lag = status.get("lag_seconds")
+        data = {
+            "lag_seconds": lag,
+            "warn_after": self.settings.sync_lag_warn_seconds,
+            "fail_after": self.settings.sync_lag_fail_seconds,
+            "last_ok_at": status.get("last_ok_at"),
+        }
+        if lag is None:
+            return Check(
+                name="sync_lag",
+                status=DEGRADED,
+                detail="no completed sync pass yet; the mirror is empty and answers will be missing",
+                data=data,
+            )
+        lag_value = float(lag)
+        if lag_value > self.settings.sync_lag_fail_seconds:
+            return Check(
+                name="sync_lag",
+                status=DOWN,
+                detail=f"mirror is {int(lag_value)}s stale, past the {self.settings.sync_lag_fail_seconds}s limit",
+                data=data,
+            )
+        if lag_value > self.settings.sync_lag_warn_seconds:
+            return Check(
+                name="sync_lag",
+                status=DEGRADED,
+                detail=f"mirror is {int(lag_value)}s stale, past the {self.settings.sync_lag_warn_seconds}s warning",
+                data=data,
+            )
+        return Check(
+            name="sync_lag", status=OK, detail=f"mirror is {int(lag_value)}s stale", data=data
+        )
+
+    def _mirror_check(self) -> Check:
+        status = self.sync.status()
+        counts = status["mirror"]
+        last_pass = status.get("last_pass") or {}
+        data = {
+            "nodes": counts["nodes"],
+            "live": counts["live"],
+            "deleted": counts["deleted"],
+            "last_pass_complete": last_pass.get("complete"),
+            "failed_passes": status.get("failed_passes", 0),
+        }
+        if counts["live"] == 0:
+            return Check(
+                name="mirror",
+                status=DEGRADED,
+                detail="mirror holds no live nodes; cs_local_search will return nothing",
+                data=data,
+            )
+        if last_pass and not last_pass.get("complete"):
+            return Check(
+                name="mirror",
+                status=DEGRADED,
+                detail="the last sync pass did not complete; deletions may not have propagated",
+                data=data,
+            )
+        return Check(
+            name="mirror",
+            status=OK,
+            detail=f"mirror holds {counts['live']} live nodes ({counts['deleted']} tombstones)",
+            data=data,
+        )
+
+    def _error_rate_check(self) -> Check:
+        snapshot = self.metrics.snapshot()
+        requests = snapshot["requests"]
+        failures = snapshot["failures"]
+        rate = (failures / requests) if requests else 0.0
+        data = {
+            "requests": requests,
+            "failures": failures,
+            "failure_rate": round(rate, 3),
+            "retries": snapshot["retries"],
+            "last_error": snapshot["last_error"],
+        }
+        if requests >= 5 and rate >= 0.5:
+            return Check(
+                name="upstream_errors",
+                status=DEGRADED,
+                detail=f"{failures} of {requests} upstream requests failed",
+                data=data,
+            )
+        return Check(
+            name="upstream_errors",
+            status=OK,
+            detail=f"{failures} failures in {requests} upstream requests",
+            data=data,
+        )
+
+    def _deep_check(self) -> Check:
+        """One extra round trip: versions of the probe node.
+
+        ``deep`` exists because a reachable server that refuses every real
+        operation (licence expired, module disabled) still answers a node read.
+        """
+        try:
+            versions = self.client.list_versions(self.settings.sync_roots[0])
+        except ConnectorError as exc:
+            return Check(
+                name="deep_read",
+                status=DEGRADED,
+                detail=f"version listing failed: {exc.code}: {exc.message}",
+            )
+        return Check(
+            name="deep_read",
+            status=OK,
+            detail=f"version listing returned {len(versions)} entries",
+            data={"version_count": len(versions)},
+        )
+
+
+def _overall(checks: list[Check]) -> str:
+    statuses = {check.status for check in checks}
+    if DOWN in statuses:
+        return DOWN
+    if DEGRADED in statuses or UNKNOWN in statuses:
+        return DEGRADED
+    return OK
