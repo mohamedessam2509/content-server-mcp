@@ -489,3 +489,24 @@ def test_a_tool_call_runs_inside_one_operation_deadline(service: Any) -> None:
         assert deadline is not None
         assert deadline.seconds == service.settings.operation_deadline_seconds
     assert current_deadline() is None
+
+
+def test_a_sync_pass_keeps_the_budget_it_was_given(service: Any) -> None:
+    """A 120s pass must not be cut at the tool call's default deadline."""
+    from content_server_mcp.models import SyncStats
+    from content_server_mcp.transport import current_deadline
+
+    seen: dict[str, Any] = {}
+
+    def fake_run(*, mode: str = "incremental", deadline_seconds: float | None = None) -> Any:
+        seen["deadline"] = current_deadline()
+        seen["budget"] = deadline_seconds
+        return SyncStats(mode=mode, started_at="2026-12-11T00:00:00Z")
+
+    service.sync.run = fake_run  # type: ignore[method-assign]
+    service.sync_now(mode="full", max_seconds=120)
+    assert seen["budget"] == 120
+    assert seen["deadline"] is not None and seen["deadline"].seconds == 120
+
+    service.sync_now(mode="full", max_seconds=0)
+    assert seen["deadline"] is not None and seen["deadline"].seconds is None

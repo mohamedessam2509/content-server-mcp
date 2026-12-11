@@ -840,7 +840,11 @@ class ConnectorService:
         # same as none. Refusing the shape is the honest answer.
         mode = _validated_sync_mode(mode)
         budget = _validated_sync_seconds(max_seconds)
-        stats = self.sync.run(mode=mode, deadline_seconds=budget)
+        # The pass has a budget of its own, and it is the caller's: a 120s pass must
+        # not be cut at the tool call's default deadline, and a 0 (no budget) must not
+        # inherit one. So the operation deadline for this call is the pass's budget.
+        with operation_deadline(budget if budget else None):
+            stats = self.sync.run(mode=mode, deadline_seconds=budget)
         # A pass changes what readiness would say, so the cached verdict goes.
         self.health.invalidate_readiness()
         # An incomplete pass is not a success. ``ok: true`` next to
