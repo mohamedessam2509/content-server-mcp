@@ -173,11 +173,13 @@ def build_server(service: ConnectorService) -> MCPServer:
         description=(
             "Search the local metadata mirror. Much faster than cs_search and works when "
             "Content Server is unreachable, but only as fresh as the last sync: the answer "
-            "includes mirror_lag_seconds."
+            "includes mirror_lag_seconds. When the answer says has_more, it also carries "
+            "next_offset: pass that back as offset to read the rows the scan budget or the "
+            "limit left behind."
         ),
     )
-    def cs_local_search(query: str, limit: int = 25) -> dict[str, Any]:
-        return _safe(service.local_search, query=query, limit=limit)
+    def cs_local_search(query: str, limit: int = 25, offset: int = 0) -> dict[str, Any]:
+        return _safe(service.local_search, query=query, limit=limit, offset=offset)
 
     # ---- nodes --------------------------------------------------------
 

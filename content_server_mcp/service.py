@@ -808,7 +808,7 @@ class ConnectorService:
         # failed to advance its cursor, so the flag now follows the pass.
         return {"ok": stats.complete, "pass": stats.to_dict(), "sync": self.sync.status()}
 
-    def local_search(self, query: str, *, limit: int = 25) -> dict[str, Any]:
+    def local_search(self, query: str, *, limit: int = 25, offset: int = 0) -> dict[str, Any]:
         """Search the mirror, applying the gate *before* the page is cut.
 
         The limit used to be applied by the store, and the permission filter ran
@@ -820,18 +820,33 @@ class ConnectorService:
         A row whose ACL cannot be established ends the search with
         ``permission_unknown`` instead of being skipped: skipping it is what made a
         partial answer look like the whole one.
+
+        ``offset`` is where to start, and ``next_offset`` comes back whenever there is
+        more to read: the search can stop at the scan budget before it reaches
+        ``limit``, and an answer that says ``has_more`` without saying where to resume
+        left the caller with no way to reach the rows it had just been told about.
+        Every row before ``next_offset`` was scanned, shown or withheld, so continuing
+        there neither repeats nor skips a row.
         """
         self._require_caller()
         self._cached_surface("cs_local_search")
+        offset = max(0, offset)
         if not self.mirror.enabled:
-            rows = self.store.local_search(query, limit=limit)
-            return {
+            # One row past the page is enough to know whether there is more, so the
+            # continuation is established rather than guessed.
+            rows = self.store.local_search(query, limit=limit + 1, offset=offset)
+            page = rows[:limit]
+            payload: dict[str, Any] = {
                 "ok": True,
-                "nodes": [row.node.to_dict() for row in rows],
-                "count": len(rows),
+                "nodes": [row.node.to_dict() for row in page],
+                "count": len(page),
                 "source": "mirror",
                 "mirror_lag_seconds": self.sync.status().get("lag_seconds"),
             }
+            if len(rows) > limit:
+                payload["has_more"] = True
+                payload["next_offset"] = offset + len(page)
+            return payload
 
         visible: list[dict[str, Any]] = []
         scanned = 0
@@ -839,15 +854,17 @@ class ConnectorService:
         exhausted = False
         budget_hit = False
         chunk = max(1, min(limit, LOCAL_SEARCH_CHUNK))
-        offset = 0
         while len(visible) < limit:
             rows = self.store.local_search(query, limit=chunk, offset=offset)
             if not rows:
                 exhausted = True
                 break
             scanned += len(rows)
-            offset += len(rows)
             for row in rows:
+                # Consumed whether it is shown or withheld: a row the gate hides was
+                # still scanned, and the offset the caller resumes from has to step
+                # over it instead of offering it again.
+                offset += 1
                 decision = self.mirror.decide(
                     row.acl,
                     require=SEE,
@@ -884,15 +901,19 @@ class ConnectorService:
             )
         if budget_hit and len(visible) < limit:
             budget_hit = bool(self.store.local_search(query, limit=1, offset=offset))
-        return {
+        has_more = budget_hit or (not exhausted and len(visible) >= limit)
+        payload = {
             "ok": True,
             "nodes": visible,
             "count": len(visible),
             "source": "mirror",
             "mirror_lag_seconds": self.sync.status().get("lag_seconds"),
             "scanned": scanned,
-            "has_more": budget_hit or (not exhausted and len(visible) >= limit),
+            "has_more": has_more,
         }
+        if has_more:
+            payload["next_offset"] = offset
+        return payload
 
     def changes(self, *, since_seq: int = 0, limit: int = 100) -> dict[str, Any]:
         """The mirror's change log, scoped to what the acting identity may see.

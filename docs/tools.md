@@ -53,6 +53,12 @@ Returns `nodes[]`, `count`, `source: "mirror"`, `mirror_lag_seconds`. Fast, and
 works while Content Server is unreachable - but only as fresh as the last sync,
 which is why the lag is in the answer.
 
+`offset` starts the search further into the match set, and whenever the answer says
+`has_more` it also carries `next_offset`: pass that back as `offset` to read what a
+scan-budget stop or the `limit` left behind. Every row before `next_offset` was
+scanned - shown or withheld by the gate - so continuing there neither repeats nor
+skips a row.
+
 ## `cs_get_node`
 
 `node_id` → `node` with `id`, `name`, `type`, `subtype`, `parent_id`, `mime_type`,

@@ -179,3 +179,55 @@ def test_a_version_listing_that_dropped_a_record_is_not_complete() -> None:
     assert history.complete is False, "a listing that lost records claimed to be the history"
     assert history.latest is None
     assert "could not be read" in (history.reason or ""), history.reason
+
+
+# --- F05 residual: a search cut short says where to continue -------------------
+
+
+def test_a_search_cut_short_by_the_scan_budget_offers_the_offset_that_continues_it(
+    mirrored_service: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``has_more`` without a continuation left the remaining rows unreachable."""
+    import content_server_mcp.service as service_module
+
+    bob = mirrored_service("bob", groups="Engineering")
+    bob.sync.run(mode="full")
+
+    monkeypatch.setattr(service_module, "LOCAL_SEARCH_SCAN_LIMIT", 2)
+    first = bob.local_search("", limit=3)
+    assert first["count"] < 3, "the budget cut the scan short of the limit"
+    assert first["has_more"] is True
+    assert first["next_offset"] == first["scanned"], (
+        "the offset has to be the first row the scan did not reach"
+    )
+
+    # Reading on from that offset reaches the rows the budget stop left behind, and
+    # none of them is a row the first page already showed.
+    monkeypatch.setattr(service_module, "LOCAL_SEARCH_SCAN_LIMIT", 2000)
+    rest = bob.local_search("", limit=100, offset=first["next_offset"])
+    assert rest["count"] > 0
+    shown = {node["id"] for node in first["nodes"]}
+    assert not shown & {node["id"] for node in rest["nodes"]}
+
+
+def test_paging_a_local_search_by_its_offset_covers_every_row_once(
+    mirrored_service: Any,
+) -> None:
+    """An offset that steps over a whole chunk would skip rows the gate let through."""
+    bob = mirrored_service("bob", groups="Engineering")
+    bob.sync.run(mode="full")
+
+    wide = bob.local_search("", limit=100)
+    everything = [node["id"] for node in wide["nodes"]]
+    assert len(everything) > 4, "the fixture needs more rows than one page"
+    assert "next_offset" not in wide, "a complete answer carries no continuation"
+
+    paged: list[int] = []
+    offset = 0
+    for _ in range(50):
+        page = bob.local_search("", limit=2, offset=offset)
+        paged.extend(node["id"] for node in page["nodes"])
+        if not page["has_more"]:
+            break
+        offset = page["next_offset"]
+    assert paged == everything, "paging by next_offset did not reproduce the full answer"

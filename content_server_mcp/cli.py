@@ -216,7 +216,7 @@ def cmd_search(args: argparse.Namespace) -> int:
     service = ConnectorService.from_settings(settings)
     try:
         if args.local:
-            result = service.local_search(args.query, limit=args.limit)
+            result = service.local_search(args.query, limit=args.limit, offset=args.offset)
         else:
             result = service.search(query=args.query, parent_id=args.parent, limit=args.limit)
         _emit(result)
@@ -282,6 +282,12 @@ def build_parser() -> argparse.ArgumentParser:
     search.add_argument("query")
     search.add_argument("--parent", type=int, default=None, help="Limit to a container node id")
     search.add_argument("--limit", type=int, default=10)
+    search.add_argument(
+        "--offset",
+        type=int,
+        default=0,
+        help="Local search only: where to resume, from a previous answer's next_offset",
+    )
     search.add_argument(
         "--local", action="store_true", help="Search the mirror instead of upstream"
     )
