@@ -24,7 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -169,7 +169,7 @@ class Transport:
     def post_form(
         self,
         path: str,
-        form: Mapping[str, str],
+        form: Mapping[str, str | Sequence[str]],
         *,
         params: list[tuple[str, str]] | None = None,
         authenticated: bool = True,
@@ -213,7 +213,7 @@ class Transport:
         path: str,
         *,
         params: list[tuple[str, str]] | None = None,
-        form: Mapping[str, str] | None = None,
+        form: Mapping[str, str | Sequence[str]] | None = None,
         authenticated: bool = True,
         content_type: str | None = None,
         max_bytes: int | None = None,
@@ -237,7 +237,7 @@ class Transport:
 
             body: bytes | None = None
             if form is not None:
-                body = urllib.parse.urlencode(dict(form)).encode("utf-8")
+                body = urllib.parse.urlencode(dict(form), doseq=True).encode("utf-8")
 
             started = time.monotonic()
             try:

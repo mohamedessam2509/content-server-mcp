@@ -24,13 +24,14 @@ Live search against Content Server.
 | Argument | Type | Notes |
 | --- | --- | --- |
 | `query` | string | full-text query, uses the server's own index |
-| `where` | string | Content Server search syntax, e.g. `{OTName:contract*}` or `{OTModifiedDate:2026-01-01..}` |
+| `where` | string | Content Server search syntax, e.g. `{OTName:contract*}` or `{OTSubType:144}` |
 
 `query`, `where` and `parent_id` are folded into **one** LQL clause, because
 26.4's `POST /v2/search` has no separate `query` or `regions` parameter:
 `cs_search(query="contract", parent_id=2002)` sends
-`where=contract AND OTLocation:2002`. A `where` that contains `or` is wrapped in
-parentheses first, so it cannot swallow the folder scope.
+`where=contract AND OTLocation:2002`. Every expression that contains a top-level
+`or` is wrapped in parentheses first - both `where` and `query` - so a scope
+cannot bind to one branch and leave the other searching the whole repository.
 | `parent_id` | int | scope to a container and its subfolders (sent inside the LQL clause as `OTLocation:<id>`) |
 | `limit` | int | default 25, capped by `CSM_MAX_SEARCH_LIMIT` |
 | `page` | int | 1-based |

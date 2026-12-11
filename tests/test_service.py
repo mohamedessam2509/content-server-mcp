@@ -37,7 +37,10 @@ def test_get_node_metadata(service: Any) -> None:
 
 def test_list_children(service: Any) -> None:
     children = service.list_children(2001)["children"]
+    # The hidden draft is listed too: the client asks for show_hidden, because a
+    # child that is missing from a listing is what the mirror reads as deleted.
     assert [child["name"] for child in children] == [
+        "Draft Policy (hidden).pdf",
         "Information Security Policy.pdf",
         "Records Retention Policy 2026.pdf",
     ]
@@ -103,9 +106,10 @@ def test_changes_feed(service: Any) -> None:
 def test_audit_trail(service: Any) -> None:
     events = service.audit(3001)
     assert events["count"] >= 1
-    # 26.4 reports an integer event type and a user id; both pass through as
-    # strings rather than being mapped to names the connector cannot verify.
-    assert {"1", "2"} & {event["event_type"] for event in events["events"]}
+    # 26.4 reports an integer event type and a user id; the type stays an integer
+    # rather than being mapped to a name the connector cannot verify.
+    assert {1, 2} & {event["event_type"] for event in events["events"]}
+    assert all(event["node_id"] == 3001 for event in events["events"])
     assert all(event["occurred_at"] for event in events["events"])
     assert all(event["user"] for event in events["events"])
 

@@ -279,7 +279,10 @@ def test_list_versions_reads_the_versions_block() -> None:
     assert versions[1].name == "doc.pdf"
     assert versions[1].size == 190120
     assert versions[1].mime_type == "application/pdf"
-    assert versions[1].created_by == "101"
+    # owner_id is the version owner's id; the schema publishes no creator name, so
+    # it is not turned into one.
+    assert versions[1].owner_id == 101
+    assert versions[1].created_by is None
 
 
 def test_list_versions_follows_page_total() -> None:
@@ -298,20 +301,25 @@ def test_list_versions_follows_page_total() -> None:
 
 
 def test_permissions_parse_the_26_4_entry_shape() -> None:
+    # permissions_V2ResponsePermissions: results[] of data.permissions[].
     payload = {
-        "results": {
-            "data": {
-                "permissions": [
-                    {"permissions": "see,see_contents", "right_id": 12, "type": "group"},
-                    {
-                        "permissions": "see, see_contents,edit_attributes",
-                        "right_id": 7,
-                        "type": "owner",
-                    },
-                    {"permissions": "see", "right_id": 99, "type": "public"},
-                ]
+        "results": [
+            {
+                "data": {
+                    "permissions": [
+                        {"permissions": "see,see_contents", "right_id": 12, "type": "group"},
+                        {
+                            "permissions": "see, see_contents,edit_attributes",
+                            "right_id": 7,
+                            "type": "owner",
+                        },
+                        {"permissions": "see", "right_id": 99, "type": "public"},
+                        {"permissions": "see", "right_id": 42, "type": "custom"},
+                    ]
+                }
             }
-        }
+        ],
+        "links": {},
     }
     client, transport = make_client([payload])
     entries = client.get_permissions(1)
@@ -321,9 +329,9 @@ def test_permissions_parse_the_26_4_entry_shape() -> None:
     assert entries[0].right_id == 12
     # no name comes back in 26.4, so the id is what a log line can show
     assert entries[0].name == "12"
-    assert entries[1].kind == "user"
+    # the four documented values are kept as sent, not flattened to "user"
+    assert [entry.kind for entry in entries] == ["group", "owner", "public", "custom"]
     assert entries[1].rights == ("edit_attributes", "see", "see_contents")
-    assert entries[2].kind == "public"
 
 
 def test_permissions_use_a_name_when_the_response_has_one() -> None:
@@ -367,15 +375,16 @@ def test_audit_events_read_the_audit_block() -> None:
             "data": {
                 "audit": [
                     {
-                        "id": 1,
-                        "audit_date": "2026-01-01T00:00:00Z",
+                        # ``id`` is the node these records belong to
+                        "id": 3001,
+                        "audit_date": "2026-01-01",
                         "event_type": 2,
                         "user_id": 101,
                         "target_user_id": 0,
                         "audit_name": "doc.pdf",
                     },
-                    {"id": 2, "audit_date": "2026-02-01T00:00:00Z", "event_type": 4},
-                    {"id": 3, "event_type": 1},
+                    {"id": 3001, "audit_date": "2026-02-01", "event_type": 4},
+                    {"id": 3001, "event_type": 1},
                 ]
             }
         },
@@ -383,10 +392,15 @@ def test_audit_events_read_the_audit_block() -> None:
     }
     client, _ = make_client([payload])
     events = client.audit_events(3001)
-    assert [event.event_type for event in events] == ["2", "4"]
+    # event_type is an integer whose enum 26.4 does not publish
+    assert [event.event_type for event in events] == [2, 4]
     assert events[0].user == "101"
     assert events[1].user is None
-    assert events[0].event_id == 1
+    # ``id`` is the node the record belongs to, never an event id, and a row
+    # without an audit_date is not an event at all
+    assert [event.node_id for event in events] == [3001, 3001]
+    assert events[0].audit_name == "doc.pdf"
+    assert len(events) == 2
 
 
 def test_whoami_reads_the_identity_and_the_groups() -> None:
@@ -431,3 +445,170 @@ def test_whoami_reports_a_group_lookup_failure_without_losing_the_identity() -> 
     assert me["user"] == "admin"
     assert me["groups"] == []
     assert me["groups_error"] is not None
+
+
+# --- envelopes, paging and search shaping the 26.4 review turned up ----------
+
+
+def test_children_read_both_documented_envelopes() -> None:
+    two = {
+        "results": [
+            {"data": {"properties": {"id": 1, "name": "a.pdf"}}},
+            {"data": {"properties": {"id": 2, "name": "b.pdf"}}},
+        ],
+        "collection": {"paging": {"total_count": 2, "page_total": 1, "limit": 100, "page": 1}},
+    }
+    one = {
+        "results": {"data": {"properties": {"id": 3, "name": "only.pdf"}}},
+        "collection": {"paging": {"total_count": 1, "page_total": 1}},
+    }
+    none = {"results": [], "collection": {"paging": {"total_count": 0, "page_total": 0}}}
+    client, _ = make_client([two, one, none])
+
+    both = client.list_children(1)
+    assert [node.name for node in both.nodes] == ["a.pdf", "b.pdf"]
+    assert both.total == 2
+    # the schema's single-object shape must not read as "no children"
+    single_child = client.list_children(2)
+    assert [node.name for node in single_child.nodes] == ["only.pdf"]
+    assert client.list_children(3).nodes == ()
+
+
+def test_children_ask_for_hidden_objects_by_default() -> None:
+    payload = {"results": [], "collection": {"paging": {"total_count": 0}}}
+    client, transport = make_client([payload])
+    client.list_children(1)
+    params = dict(transport.calls[0][2]["params"])
+    assert params["show_hidden"] == "true"
+
+
+def test_search_sends_select_as_a_list_of_regions() -> None:
+    payload = {"results": [], "collection": {"paging": {"total_count": 0}}}
+    client, transport = make_client([payload])
+    client.search(query="contract", select=["OTName", "OTFileSize"])
+    form = transport.calls[0][2]["form"]
+    assert form["select"] == ["OTName", "OTFileSize"]
+    assert form["where"] == "contract"
+    assert "query" not in form
+    assert "regions" not in form
+
+
+def test_lql_where_groups_every_expression_before_scoping_it() -> None:
+    from content_server_mcp.client import lql_where
+
+    assert lql_where(query="contract OR agreement", parent_id=2000) == (
+        "(contract OR agreement) AND OTLocation:2000"
+    )
+    assert lql_where(where="OTName:a OR OTName:b", query="c OR d", parent_id=2000) == (
+        "(OTName:a OR OTName:b) AND (c OR d) AND OTLocation:2000"
+    )
+    assert lql_where(where="{OTName:a}") == "{OTName:a}"
+
+
+def test_delta_window_clause_is_closed_on_both_ends() -> None:
+    from content_server_mcp.client import modify_date_clause
+    from content_server_mcp.config import DEFAULT_DELTA_WHERE
+
+    clause = modify_date_clause("20261201", "20261211", DEFAULT_DELTA_WHERE)
+    assert clause == '{OTModifyDate:(QLRANGE "20261201 ~ 20261211")}'
+    assert ".." not in clause
+
+
+def test_whoami_sends_no_node_projection_and_reads_the_data_block() -> None:
+    identity = {"data": {"id": 100, "name": "admin", "display_name": "Admin", "type": 1}}
+    groups = {"results": [{"data": {"properties": {"id": 104, "name": "Administrators"}}}]}
+    client, transport = make_client([identity, groups])
+    me = client.whoami()
+    # fields=properties is a node projection; this response has no properties block
+    assert not transport.calls[0][2].get("params")
+    assert me["user"] == "admin"
+    assert me["display_name"] == "Admin"
+    assert me["groups"] == ["Administrators"]
+    assert me["groups_complete"] is True
+
+
+def _group_page(names: list[str], start: int = 1) -> dict[str, Any]:
+    return {
+        "results": [
+            {"data": {"properties": {"id": start + index, "name": name}}}
+            for index, name in enumerate(names)
+        ]
+    }
+
+
+def test_group_membership_is_paged_and_completeness_is_reported() -> None:
+    full = [f"Group{i}" for i in range(100)]
+    client, transport = make_client([_group_page(full), _group_page(["Last"], start=500)])
+    names, _ids, complete = client.list_groups(page_size=100)
+    assert len(names) == 101
+    assert complete is True
+    assert transport.calls[1][2]["params"] == [("page", "2"), ("limit", "100")]
+
+
+def test_a_group_list_that_never_ends_is_reported_incomplete() -> None:
+    pages = [_group_page(["A", "B"], start=index * 10) for index in range(3)]
+    client, _ = make_client(pages)
+    names, _, complete = client.list_groups(page_size=2, max_pages=3)
+    assert names == ["A", "B"] * 3
+    assert complete is False
+
+
+def test_renditions_read_both_documented_envelopes() -> None:
+    top = {"data": [{"rendition_type": "pdf", "mime_type": "application/pdf", "file_size": 10}]}
+    as_list = {"results": {"data": [{"rendition_type": "thumb", "mime_type": "image/png"}]}}
+    as_object = {"results": {"data": {"rendition_type": "pdf", "mime_type": "application/pdf"}}}
+    client, _ = make_client([top, as_list, as_object])
+    assert [item.rendition_type for item in client.list_renditions(1, 1)] == ["pdf"]
+    assert [item.rendition_type for item in client.list_renditions(1, 1)] == ["thumb"]
+    assert [item.rendition_type for item in client.list_renditions(1, 1)] == ["pdf"]
+
+
+def test_unrecognised_search_envelope_is_a_protocol_error() -> None:
+    client, _ = make_client([{"items": [], "meta": {"truncated": True}}])
+    with pytest.raises(ProtocolError):
+        client.search(query="contract")
+
+
+def test_unrecognised_children_envelope_is_a_protocol_error() -> None:
+    client, _ = make_client([{"children": []}])
+    with pytest.raises(ProtocolError):
+        client.list_children(2000)
+
+
+def test_permissions_page_to_the_end_without_a_published_paging_block() -> None:
+    first = {
+        "results": [
+            {
+                "data": {
+                    "permissions": [
+                        {"permissions": "see", "right_id": 1, "type": "custom"},
+                        {"permissions": "see", "right_id": 2, "type": "custom"},
+                    ]
+                }
+            }
+        ]
+    }
+    second = {
+        "results": [
+            {
+                "data": {
+                    "permissions": [
+                        {"permissions": "see", "right_id": 3, "type": "owner"},
+                    ]
+                }
+            }
+        ]
+    }
+    client, transport = make_client([first, second])
+    entries = client.get_permissions(1, page_size=2)
+    assert [entry.right_id for entry in entries] == [1, 2, 3]
+    assert transport.calls[1][2]["params"] == [("page", "2"), ("limit", "2")]
+
+
+def test_audit_date_filters_are_dates_not_timestamps() -> None:
+    payload = {"results": {"data": {"audit": []}}, "collection": {"paging": {"total_count": 0}}}
+    client, transport = make_client([payload])
+    client.audit_events(3001, since="2026-01-01T10:30:00Z", until="20260131")
+    params = dict(transport.calls[0][2]["params"])
+    assert params["where_audit_date_start"] == "2026-01-01"
+    assert params["where_audit_date_end"] == "2026-01-31"

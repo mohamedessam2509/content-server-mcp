@@ -77,8 +77,9 @@ def build_server(service: ConnectorService) -> MCPServer:
         description=(
             "Search Content Server live. Use `query` for full text and/or `where` for "
             "Content Server search syntax, for example {OTName:contract*} or "
-            "{OTModifiedDate:2026-01-01..}. Narrow to a folder with `parent_id`. "
-            "Results are already filtered to what the acting identity may see."
+            "{OTSubType:144}. Narrow to a folder with `parent_id` (it scopes to the "
+            "folder and everything below it). Results are already filtered to what "
+            "the acting identity may see."
         ),
     )
     def cs_search(

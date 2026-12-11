@@ -93,6 +93,30 @@ def normalize_base_url(raw: str) -> str:
     return candidate
 
 
+# The modified-date clause the incremental pass sends. The 26.4 REST
+# specification documents no date-range region at all, so this follows the region
+# name and calendar-date form OpenText's own LQL material uses (``OTModifyDate``,
+# ``YYYYMMDD``, the ``QLRANGE`` operator) and remains an assumption until a live
+# instance confirms it. Override it with CSM_SYNC_DELTA_WHERE once you know what
+# your server accepts; ``{from_date}`` and ``{to_date}`` are substituted.
+DEFAULT_DELTA_WHERE = '{OTModifyDate:(QLRANGE "{from_date} ~ {to_date}")}'
+
+
+def _delta_where(raw: str) -> str:
+    """Validate a delta where-clause template."""
+    template = raw.strip() or DEFAULT_DELTA_WHERE
+    for placeholder in ("{from_date}", "{to_date}"):
+        if placeholder not in template:
+            raise ConfigError(
+                f"CSM_SYNC_DELTA_WHERE must contain {placeholder}",
+                hint=f"Example: {DEFAULT_DELTA_WHERE}",
+            )
+    # The template carries LQL braces (``{OTModifyDate:...}``), so it is filled in
+    # by substitution rather than str.format: a format call would try to read the
+    # region name as a field.
+    return template
+
+
 @dataclass(frozen=True)
 class Identity:
     """Whose permissions the connector acts with.
@@ -107,6 +131,13 @@ class Identity:
     ``right_id`` and no name at all. Matching on the id is exact; matching on a
     name is only possible when something upstream expanded the entry. Both are
     optional, and an identity with neither id still works in passthrough mode.
+
+    ``groups_complete`` says whether the group list is known to be the whole list.
+    ``GET /v2/members/memberof`` is paged and publishes no paging block, so a read
+    that stops early is indistinguishable from a short list unless it is recorded:
+    a mirror matching a partial group list denies access the identity really has,
+    and reporting that denial as a fact would be the quiet wrongness this whole
+    module exists to avoid.
     """
 
     user: str | None = None
@@ -114,6 +145,7 @@ class Identity:
     display_name: str | None = None
     user_id: int | None = None
     group_ids: tuple[int, ...] = ()
+    groups_complete: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -122,6 +154,7 @@ class Identity:
             "display_name": self.display_name,
             "user_id": self.user_id,
             "group_ids": list(self.group_ids),
+            "groups_complete": self.groups_complete,
         }
 
 
@@ -157,6 +190,8 @@ class Settings:
     sync_lag_warn_seconds: int = 1800
     sync_lag_fail_seconds: int = 21600
     full_resync_interval_seconds: int = 86400
+    sync_delta_where: str = DEFAULT_DELTA_WHERE
+    sync_delta_overlap_seconds: int = 300
 
     rendition_cache_dir: str = ""
     rendition_max_bytes: int = 32 * 1024 * 1024
@@ -320,6 +355,14 @@ class Settings:
                 field_name="CSM_SYNC_LAG_FAIL_SECONDS",
                 minimum=0,
             ),
+            sync_delta_where=_delta_where(
+                get("SYNC_DELTA_WHERE", DEFAULT_DELTA_WHERE) or DEFAULT_DELTA_WHERE
+            ),
+            sync_delta_overlap_seconds=_int(
+                get("SYNC_DELTA_OVERLAP_SECONDS", "300") or "300",
+                field_name="CSM_SYNC_DELTA_OVERLAP_SECONDS",
+                minimum=0,
+            ),
             full_resync_interval_seconds=_int(
                 get("FULL_RESYNC_INTERVAL_SECONDS", "86400") or "86400",
                 field_name="CSM_FULL_RESYNC_INTERVAL_SECONDS",
@@ -402,6 +445,8 @@ class Settings:
             "sync_roots": list(self.sync_roots),
             "sync_page_size": self.sync_page_size,
             "sync_interval_seconds": self.sync_interval_seconds,
+            "sync_delta_where": self.sync_delta_where,
+            "sync_delta_overlap_seconds": self.sync_delta_overlap_seconds,
             "rendition_cache_dir": self.rendition_cache_dir,
             "rendition_max_bytes": self.rendition_max_bytes,
             "rendition_mime_allowlist": list(self.rendition_mime_allowlist),

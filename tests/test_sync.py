@@ -235,3 +235,125 @@ def test_node_acl_failure_does_not_abort_the_pass(
     stats = engine.run(mode="full")
     assert stats.complete is True
     assert any("acl for 3001" in error for error in stats.errors)
+
+
+# --- the delta pass and the difference between "not visible" and "deleted" ----
+
+
+def test_delta_pass_sends_a_closed_window(
+    engine: SyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine.run(mode="full")
+    sent: list[str] = []
+    original = engine.client.search
+
+    def spy(**kwargs: Any) -> Any:
+        sent.append(kwargs.get("where") or "")
+        return original(**kwargs)
+
+    monkeypatch.setattr(engine.client, "search", spy)
+    stats = engine.run(mode="incremental")
+    assert stats.complete is True
+    assert sent, "the delta pass must send a where clause"
+    assert "QLRANGE" in sent[0]
+    # an open-ended clause ("2026-01-01..") is what the review flagged
+    assert ".." not in sent[0]
+    assert stats.window and ".." in stats.window
+
+
+def test_an_unreadable_search_answer_does_not_move_the_cursor(
+    service: Any, sim: SimulatorServer
+) -> None:
+    """An answer the client cannot read is "I do not know", not "nothing changed"."""
+    service.sync.run(mode="full")
+    cursor = service.store.get_state("search_cursor")
+    live_before = service.store.counts()["live"]
+
+    sim.faults.garbled_search = True
+    try:
+        stats = service.sync.run(mode="incremental")
+    finally:
+        sim.faults.garbled_search = False
+
+    assert stats.complete is False
+    assert any("protocol" in error.lower() for error in stats.errors)
+    assert service.store.get_state("search_cursor") == cursor
+    assert stats.deleted == 0
+    assert service.store.counts()["live"] == live_before
+
+
+def test_a_hidden_child_is_not_treated_as_deleted(engine: SyncEngine, repository: Any) -> None:
+    engine.run(mode="full")
+    repository.nodes[3001].hidden = True
+    repository.touch(2001)
+    stats = engine.run(mode="incremental")
+    assert stats.complete is True
+    assert stats.deleted == 0
+    assert engine.store.get_node(3001) is not None
+
+
+def test_a_moved_node_is_re_applied_not_tombstoned(engine: SyncEngine, repository: Any) -> None:
+    engine.run(mode="full")
+    repository.nodes[3004].parent_id = 2001  # moved out of Contracts
+    repository.touch(2002)
+    stats = engine.run(mode="incremental")
+    assert stats.deleted == 0
+    assert stats.moved >= 1
+    row = engine.store.get_node(3004)
+    assert row is not None
+    assert row.node.parent_id == 2001
+
+
+def test_a_node_that_cannot_be_read_is_left_alone(
+    engine: SyncEngine, repository: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine.run(mode="full")
+    repository.delete_node(3004)
+    repository.touch(2002)
+
+    from content_server_mcp.errors import UpstreamForbidden
+
+    def deny(node_id: int, **kwargs: Any) -> Any:
+        raise UpstreamForbidden("denied", node_id=node_id)
+
+    monkeypatch.setattr(engine.client, "get_node", deny)
+    stats = engine.run(mode="incremental")
+    assert stats.deleted == 0
+    assert stats.unverified >= 1
+    assert engine.store.get_node(3004) is not None
+
+
+def test_a_confirmed_404_is_a_deletion(engine: SyncEngine, repository: Any) -> None:
+    engine.run(mode="full")
+    repository.delete_node(3004)
+    repository.touch(2002)
+    stats = engine.run(mode="incremental")
+    assert stats.deleted >= 1
+    assert engine.store.get_node(3004) is None
+    assert engine.store.get_node(3004, include_deleted=True) is not None
+
+
+def test_mirror_mode_keeps_the_last_known_acl_when_the_read_fails(
+    sim: SimulatorServer, make_settings: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from content_server_mcp.errors import UpstreamForbidden
+    from content_server_mcp.service import ConnectorService
+
+    settings = make_settings(sim.base_url, CSM_PERMISSION_MODE="mirror", CSM_IDENTITY_USER="admin")
+    service = ConnectorService.from_settings(settings)
+    try:
+        service.sync.run(mode="full")
+        before, _ = service.store.get_acl(3001)
+        assert before
+
+        def deny(node_id: int, **kwargs: Any) -> Any:
+            raise UpstreamForbidden("denied", node_id=node_id)
+
+        monkeypatch.setattr(service.client, "get_permissions", deny)
+        stats = service.sync.run(mode="full")
+        after, _ = service.store.get_acl(3001)
+        # an unreadable ACL is not an empty ACL
+        assert after == before
+        assert any("acl for 3001" in error for error in stats.errors)
+    finally:
+        service.close()

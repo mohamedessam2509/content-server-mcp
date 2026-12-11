@@ -7,11 +7,21 @@ and frequently switched off in production.
 
 This engine uses three mechanisms, in increasing cost:
 
-1. **Delta by modified date** (every pass). ``where={OTModifiedDate:<since>..}``
-   returns everything created or changed since the last completed pass. The
-   cursor is the *start time of the pass*, never the newest timestamp seen, so a
-   node modified while the pass is running is picked up next time. Re-reading a
-   few nodes is cheap; missing one is not.
+1. **Delta by modified date** (every pass). A single bounded clause asks for
+   everything modified in a closed window that starts a little before the stored
+   cursor and ends at the moment the pass began, and the nodes it returns are
+   applied once each (deduplicated by node id) even where the window overlaps the
+   previous pass. The cursor is the *start time of the pass*, never the newest
+   timestamp seen, so a node modified while the pass is running is picked up next
+   time. Re-reading a few nodes is cheap; missing one is not.
+
+   That clause is an assumption, not a documented 26.4 contract: the REST
+   specification publishes no date-range region, so the default follows OpenText's
+   LQL form (``OTModifyDate``, ``YYYYMMDD``, ``QLRANGE``), is overridable with
+   ``CSM_SYNC_DELTA_WHERE``, and is verified on a live instance before anyone
+   trusts it (docs/live-instance-checklist.md). What the engine does *not* do is
+   guess in the other direction: an answer it cannot read, or a pass that hit its
+   page budget or deadline, leaves the cursor exactly where it was.
 
 2. **Targeted deletion check** (every delta pass). Content Server bumps a
    container's modify date when a child is added or removed. Every container
@@ -41,9 +51,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .client import ContentServerClient
+from .client import ContentServerClient, modify_date_clause
 from .config import Settings
-from .errors import ConnectorError, SyncBusy
+from .errors import ConnectorError, NotFound, SyncBusy
 from .models import Node, SyncStats
 from .permissions import PermissionMirror
 from .store import Store, utc_now
@@ -152,9 +162,30 @@ class SyncEngine:
     # ---- delta --------------------------------------------------------
 
     def _run_delta(self, stats: SyncStats, deadline: float | None) -> None:
-        since = self.store.get_state(STATE_CURSOR) or _iso_seconds_ago(3600)
+        """One incremental pass over a bounded modified-date window.
+
+        The window is closed at both ends on purpose. An open-ended "everything
+        since X" clause is what the connector used to send, and it has two failure
+        modes: a server that does not understand the region answers with everything
+        (or nothing), and neither answer is distinguishable from a real one. A
+        closed window that starts before the cursor and ends when the pass started
+        is recoverable - anything modified while the pass runs falls inside the next
+        window - and every id it returns is applied once.
+
+        An unreadable response raises out of the search call, which the caller
+        records as an incomplete pass: the cursor is not advanced, tombstones are
+        not written, and the health check reports the mirror as stale rather than
+        current.
+        """
+        pass_start = stats.started_at
+        cursor = self.store.get_state(STATE_CURSOR)
+        since = _overlap_start(cursor, self.settings.sync_delta_overlap_seconds)
+        from_date, to_date = _window_dates(since, pass_start)
+        where = modify_date_clause(from_date, to_date, self.settings.sync_delta_where)
+        stats.window = f"{from_date}..{to_date}"
         page = 1
         touched_containers: set[int] = set()
+        applied: set[int] = set()
         newest: str | None = None
         while True:
             if _expired(deadline, self._monotonic):
@@ -162,7 +193,7 @@ class SyncEngine:
                 stats.errors.append("deadline reached before the delta finished")
                 return
             result = self.client.search(
-                where=f"{{OTModifiedDate:{since}..}}",
+                where=where,
                 page=page,
                 limit=self.settings.sync_page_size,
             )
@@ -170,6 +201,12 @@ class SyncEngine:
             if not result.nodes:
                 break
             for node in result.nodes:
+                if node.id in applied:
+                    # The window deliberately overlaps the previous pass, and a
+                    # node can also shift between pages while the pass runs.
+                    # Applying it twice would double-count it and re-stamp it.
+                    continue
+                applied.add(node.id)
                 self._apply(node, stats)
                 if node.container:
                     touched_containers.add(node.id)
@@ -233,11 +270,18 @@ class SyncEngine:
             stats.errors.append("deletions skipped: the walk did not complete")
             return
 
-        # Every node the walk did not see is gone upstream. This is the only
-        # place a tombstone is written from a walk, and the walk completed.
+        # Every node the walk did not see is a candidate deletion, and each one is
+        # confirmed against the node itself before it is tombstoned: a node can be
+        # absent from the walk because it was deleted, because it moved outside the
+        # synced roots, or because this identity may no longer see it.
         for node_id in self.store.live_node_ids():
-            if node_id not in seen and self.store.mark_deleted(node_id, source="full"):
-                stats.deleted += 1
+            if node_id in seen:
+                continue
+            if _expired(deadline, self._monotonic):
+                stats.complete = False
+                stats.errors.append("deadline reached before the deletion check finished")
+                return
+            self._confirm_gone(node_id, stats)
         self.store.set_state(STATE_LAST_FULL, stats.started_at)
 
     def _walk_container(
@@ -291,9 +335,44 @@ class SyncEngine:
 
     def _tombstone_missing(self, parent_id: int, seen: set[int], stats: SyncStats) -> None:
         for child_id in self.store.children_ids(parent_id):
-            if child_id not in seen and self.store.mark_deleted(child_id, source="delta"):
+            if child_id in seen:
+                continue
+            self._confirm_gone(child_id, stats)
+
+    def _confirm_gone(self, node_id: int, stats: SyncStats) -> None:
+        """Tombstone a node only once the node itself says it is gone.
+
+        Absence from a child listing is not evidence of deletion. A node can be
+        hidden from a listing, moved outside the synced roots, or withheld from this
+        identity by an ACL, and tombstoning any of those would tell an agent that a
+        document it can still open has been deleted - a wrong answer the agent has
+        no way to check. So the node is read directly:
+
+        * a 404 is a deletion, and the only thing that writes a tombstone;
+        * a node that still reads back is re-applied, which records the move;
+        * a read that fails any other way (403, 5xx, timeout) leaves the mirror
+          untouched and is counted as unverified, because "I could not check" is
+          not "it is gone".
+        """
+        try:
+            node = self.client.get_node(node_id)
+        except NotFound:
+            if self.store.mark_deleted(node_id, source="verify"):
                 stats.deleted += 1
-                logger.info("tombstoned node %s (no longer under %s)", child_id, parent_id)
+                logger.info("tombstoned node %s: the node itself answers 404", node_id)
+            return
+        except ConnectorError as exc:
+            stats.unverified += 1
+            logger.warning(
+                "cannot confirm node %s is gone (%s: %s); leaving it in the mirror",
+                node_id,
+                exc.code,
+                exc.message,
+            )
+            return
+        self._apply(node, stats)
+        stats.moved += 1
+        logger.info("node %s still exists but is no longer under its mirrored parent", node_id)
 
     # ---- persistence --------------------------------------------------
 
@@ -304,11 +383,14 @@ class SyncEngine:
             try:
                 acl = self.client.get_permissions(node.id)
             except ConnectorError as exc:
-                # A node whose ACL we cannot read must not enter the mirror as
-                # "no ACL": the permission layer would deny it, which is safe but
-                # would silently hide the node. Record it and keep going.
+                # An ACL that could not be read - or could not be shown to be
+                # complete - must not be written as an empty one. Writing () would
+                # look like "this node grants nothing" and silently hide it from
+                # every identity; passing None keeps the ACL this node was last
+                # synced with, so the gate keeps failing closed on its own freshness
+                # bound while the error is recorded.
                 stats.errors.append(f"acl for {node.id}: {exc.code}")
-                acl = ()
+                acl = None
         outcome = self.store.upsert_node(node, source="sync", acl=acl)
         if outcome == "added":
             stats.added += 1
@@ -363,6 +445,36 @@ def _age_seconds(stamp: str | None) -> float | None:
 
 def _iso_seconds_ago(seconds: int) -> str:
     return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat(timespec="seconds")
+
+
+def _overlap_start(cursor: str | None, overlap_seconds: int) -> str:
+    """Start of the delta window: the cursor minus a deliberate overlap.
+
+    With no cursor yet, an hour back is enough for the first incremental pass; the
+    first pass after a fresh start is a full walk anyway.
+    """
+    if not cursor:
+        return _iso_seconds_ago(3600 + overlap_seconds)
+    try:
+        moment = datetime.fromisoformat(cursor.replace("Z", "+00:00"))
+    except ValueError:
+        return _iso_seconds_ago(3600 + overlap_seconds)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return (moment - timedelta(seconds=overlap_seconds)).isoformat(timespec="seconds")
+
+
+def _window_dates(since: str, until: str) -> tuple[str, str]:
+    """The ``YYYYMMDD`` bounds of a window, as OpenText's LQL date form wants them."""
+    return _date_of(since), _date_of(until)
+
+
+def _date_of(stamp: str) -> str:
+    try:
+        moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.now(timezone.utc).strftime("%Y%m%d")
+    return moment.strftime("%Y%m%d")
 
 
 def containers_in(nodes: Iterable[Node]) -> set[int]:

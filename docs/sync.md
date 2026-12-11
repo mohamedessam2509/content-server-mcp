@@ -17,16 +17,26 @@ carries `mirror_lag_seconds`.
 
 ```
 POST /api/v2/search
-  where={OTModifiedDate:<cursor>..}
+  where={OTModifyDate:(QLRANGE "<cursor date - overlap> ~ "<pass start date">}
   page=1..n, limit=CSM_SYNC_PAGE_SIZE
 ```
 
-For each node: upsert, and in mirror mode fetch its effective ACL. The cursor
-written at the end is the **start time of the pass**, not the newest timestamp
-seen. That one choice removes a whole class of bug: a node modified while the
-pass is running sorts before the cursor if you use "newest seen" and is lost
-until it changes again. With "pass start" it is simply re-read next time, and
-re-reading a few nodes costs nothing.
+For each node: upsert once (deduplicated by node id, because the window
+deliberately overlaps the previous pass), and in mirror mode fetch its effective
+ACL. The cursor written at the end is the **start time of the pass**, not the
+newest timestamp seen. That one choice removes a whole class of bug: a node
+modified while the pass is running sorts before the cursor if you use "newest
+seen" and is lost until it changes again. With "pass start" it is simply re-read
+next time, and re-reading a few nodes costs nothing.
+
+The clause is **closed at both ends and unverified**. No modified-date region
+appears anywhere in the 26.4 REST specification; the default follows the region
+name and calendar-date form OpenText's own LQL material uses, and
+`CSM_SYNC_DELTA_WHERE` overrides it once a live instance has said what it
+accepts. The safe half of this is not the clause, it is the reaction to a bad
+answer: a response the client cannot read is a `protocol_error`, the pass records
+itself incomplete, and **the cursor does not move**. An unreadable answer is never
+recorded as "nothing changed".
 
 ### 2. Targeted deletion check (every delta pass)
 

@@ -172,6 +172,8 @@ documents all of them. The ones that change behaviour:
 | `CSM_SYNC_STRATEGY` | `search` | `search` (delta + targeted deletion check) or `full` (always walk) |
 | `CSM_SYNC_INTERVAL_SECONDS` | `900` | how often the daemon syncs, if you run one |
 | `CSM_SYNC_LAG_WARN_SECONDS` / `..._FAIL_SECONDS` | `1800` / `21600` | when health turns `degraded` / `down` |
+| `CSM_SYNC_DELTA_WHERE` | `{OTModifyDate:(QLRANGE "{from_date} ~ {to_date}")}` | the delta window clause; override it once a live instance says what it accepts |
+| `CSM_SYNC_DELTA_OVERLAP_SECONDS` | `300` | overlap before the cursor so a pass never starts where the last one ended |
 | `CSM_RENDITION_MAX_BYTES` | 32 MiB | hard cap on a rendition download |
 | `CSM_RENDITION_MIME_ALLOWLIST` | pdf, png, jpeg, text | rendition types the connector will hand to an agent |
 
@@ -213,23 +215,36 @@ deletion, and per-node audit is expensive and usually switched off.
 
 Three mechanisms, in increasing cost ([docs/sync.md](docs/sync.md)):
 
-1. **Delta** every pass: `where={OTModifiedDate:<since>..}`. The cursor is the
-   *start time of the pass*, never the newest timestamp seen, so a node modified
-   during the pass is re-read next time. Re-reading a few nodes is cheap;
-   missing one is not.
+1. **Delta** every pass: one *closed* window that starts a little before the
+   stored cursor and ends at the moment the pass began, with every id it returns
+   applied once even where the window overlaps the previous pass. The cursor is
+   the *start time of the pass*, never the newest timestamp seen, so a node
+   modified during the pass is re-read next time. Re-reading a few nodes is cheap;
+   missing one is not. The clause itself is the one unverified piece in the whole
+   connector - see "Not confirmed" above - and a pass that cannot read its answer
+   leaves the cursor exactly where it was.
 2. **Targeted deletion check**: Content Server bumps a container's modify date
    when a child is added or removed, so every container touched by the delta is
-   re-listed once and vanished children are tombstoned. Bounded by changed
-   containers, not by tree size.
+   re-listed once and children that are missing are checked one by one. Bounded by
+   changed containers, not by tree size.
 3. **Full walk** on demand or on a schedule, as the backstop for deployments
    where (2) does not hold.
 
-The rule that matters more than any of them: **a tombstone is only ever written
-by a walk that completed.** A pass that hits its page budget, its deadline or an
-upstream error skips deletions and records itself incomplete. A half-finished
-walk that deleted "missing" nodes would quietly empty an agent's view of the
-repository, which is worse than a stale entry. There is a test for exactly that
-scenario (`tests/test_sync.py::test_deletions_are_skipped_when_the_walk_does_not_complete`).
+Two rules matter more than any of them:
+
+* **A tombstone is only ever written by a pass that completed.** A pass that hits
+  its page budget, its deadline or an upstream error skips deletions and records
+  itself incomplete. A half-finished walk that deleted "missing" nodes would
+  quietly empty an agent's view of the repository, which is worse than a stale
+  entry (`tests/test_sync.py::test_deletions_are_skipped_when_the_walk_does_not_complete`).
+* **Absence from a listing is not a deletion.** A node can be missing from a child
+  listing because it was deleted, because it is hidden and the listing did not ask
+  for hidden objects, because it moved outside the synced roots, or because this
+  identity may no longer see it. So listings ask for hidden objects
+  (`show_hidden=true`), and a missing child is confirmed by reading the node
+  itself: a 404 tombstones it, a node that still reads is re-applied as moved, and
+  a read that fails any other way is counted as unverified and left in the mirror.
+  `cs_sync_now` reports `deleted`, `moved` and `unverified` separately.
 
 Agents can follow changes cheaply with `cs_changes` and the `last_seq` from the
 previous answer.
@@ -265,35 +280,84 @@ deployment may sit behind a different `otcs` context path.
 | Purpose | Call in 26.4 | What comes back |
 | --- | --- | --- |
 | ticket login | `POST /api/v1/auth` form `username`, `password` | `{"ticket": ...}`, then header `OTCSTicket` |
-| identity | `GET /api/v1/auth` (there is no `/v2/me` in 26.4) | `{"data": {id, name, display_name, ...}}` |
-| groups | `GET /api/v2/members/memberof` | `results[]` of member objects with `id` and `name` |
+| identity | `GET /api/v1/auth`, no projection (there is no `/v2/me` in 26.4) | `{"data": {id, name, display_name, ...}}` |
+| groups | `GET /api/v2/members/memberof?page=&limit=` | `results[].data.properties` with `id` and `name`; no paging block published, so it is read until a short page |
 | node | `GET /api/v2/nodes/{id}?fields=properties&fields=versions.element(0)` | `results.data.properties` + latest `versions` |
-| children | `GET /api/v2/nodes/{id}/nodes?page=&limit=&fields=properties&fields=versions.element(0)` | `results[]` + `collection.paging` |
-| versions | `GET /api/v2/nodes/{id}/versions?order=asc&page=&limit=` | `results[].data.versions` + `collection[].paging[]` |
-| renditions | `GET /api/v2/nodes/{id}/versions/{n}/renditions` | `data[]` with `rendition_type` |
+| children | `GET /api/v2/nodes/{id}/nodes?page=&limit=&show_hidden=true&fields=...` | `results[]` **or** one `results.data`, plus `collection.paging` |
+| versions | `GET /api/v2/nodes/{id}/versions?order=asc&page=&limit=` | `results[].data.versions` + `collection[0].paging[0]` (`limit`, `page`, `page_total`) |
+| renditions | `GET /api/v2/nodes/{id}/versions/{n}/renditions` | `data[]` **or** `results.data` (a list, or one object when filtered) |
 | rendition bytes | `GET .../renditions/content?rendition_type=<kind>` (`rendition_type` is required) | the file |
-| search | `POST /api/v2/search` form `where`, `page`, `limit`, `sort`, `select` | `results[].data.properties` + `collection.paging.total_count` |
-| permissions | `GET /api/v2/nodes/{id}/permissions` | `results.data.permissions[]` of `{permissions, right_id, type}` |
-| audit | `GET /api/v2/nodes/{id}/audit?page=&limit=&where_audit_date_start=&where_audit_date_end=` | `results.data.audit[]` |
+| search | `POST /api/v2/search` form `where`, `page`, `limit`, `sort`, `select` (a list of regions) | `results[].data.properties` + `collection.paging.total_count` |
+| permissions | `GET /api/v2/nodes/{id}/permissions?page=&limit=` | `results[].data.permissions[]` of `{permissions, right_id, type}` |
+| audit | `GET /api/v2/nodes/{id}/audit?page=&limit=&where_audit_date_start=&where_audit_date_end=` (`format: date`) | `results.data.audit[]`; `id` is the node id |
 | OTDS ticket | `POST /otdsws/v1/authentication/credentials` | `{"ticket": ...}` |
 | OTDS token | `POST /otdsws/oauth2/token` (client credentials) | `{"access_token": ...}` |
 
-Three details of that specification shape this connector more than the rest:
+### Confirmed against the 26.4 specification
 
-* **Search takes one LQL clause.** There is no `query` parameter and no
-  `regions` parameter on `POST /v2/search`: free text and folder scoping both go
-  inside `where` (`OTLocation:<id>` for a folder). The connector builds that
-  clause for you from `query`, `where` and `parent_id`. `GET /v2/search` is
-  marked deprecated in 26.4, so the POST form is used.
+These are read off OpenText's published OpenAPI document for 26.4 ("Content
+Server Rest API" 2.1.0, OAS 3.0.3) and are what the code and the simulator do:
+
+* **Search takes one LQL clause and a list of regions.** `POST /v2/search` has no
+  `query` parameter and no `regions` parameter - `regions` is in the *response*.
+  `select` is an array of region names, sent as a repeated form field. Free text
+  and folder scope both go inside `where`. `GET /v2/search` is the one operation
+  the document marks `deprecated: true`, so the POST form is used.
 * **A permission entry is `{permissions: "see,see_contents", right_id: 12,
-  type: "owner"}`** - the rights are a comma separated string and the member is
-  an id with no name beside it. Mirror mode therefore matches on the member id.
+  type: "owner"}`**, wrapped in `results[].data.permissions[]`. The rights are a
+  comma separated string, the member is an integer id with no name beside it, and
+  `type` enumerates exactly `owner`, `group`, `public` and `custom`. Mirror mode
+  therefore matches on the member id, and the four type values are kept as sent.
+* **Identity is `GET /api/v1/auth`** and returns `{"data": {...}}` with an integer
+  `id`, a `name` (the login) and `display_name`. Its `fields` projection is
+  top-level (`fields=data`); the response has no `properties` block, so the
+  connector sends no projection at all.
+* **Versions page with `limit`, `page` and `page_total`** under
+  `collection[0].paging[0]` - there is no `total_count` in that block, and a
+  client that expected one would report zero versions.
+* **`id` in an audit row is the node the record belongs to**, not an event id
+  ("The node ID (which these audit records belong to)"). The response publishes no
+  unique event id, so the connector does not invent one, and `event_type` stays
+  the integer the server sent.
+* **`where_audit_date_start` / `where_audit_date_end` are `format: date`**, so the
+  connector sends `YYYY-MM-DD`.
 * **Size and mime type are version facts, not node properties.** A node read asks
   for the latest version (`fields=versions.element(0)`) to get them.
+* **Downloading a rendition requires `rendition_type`** as a query parameter;
+  listing renditions does not.
+
+### Not confirmed, and how the connector behaves until it is
+
+* **The children envelope.** The document declares one `results.data` object for
+  `GET /v2/nodes/{id}/nodes`, while OpenText's own client library (pyxecm) shows
+  two children as `results[].data.properties`. A folder with two children is not
+  going to answer with one, so the schema looks wrong - but "looks wrong" is not
+  "verified". The client reads both, and the simulator can answer in either
+  (`Faults.children_envelope`), including the zero-child and one-child cases where
+  the two shapes are indistinguishable.
+* **The rendition list envelope.** The schema says top-level `data[]`; the
+  operation text says `results.data` is a list when unfiltered and one object when
+  filtered. All three are read, and the shape that arrived is logged at debug
+  level.
+* **Any modified-date search region.** The 26.4 document publishes none. The
+  delta pass sends a *closed* window (`{OTModifyDate:(QLRANGE "YYYYMMDD ~
+  YYYYMMDD")}`, following OpenText's LQL material), it is overridable with
+  `CSM_SYNC_DELTA_WHERE`, and it is on the live checklist. Until it is confirmed,
+  the safe behaviour is the one implemented: a clause the server does not
+  understand produces either no results or an error, and neither moves the
+  cursor.
+* **The audit `event_type` enum**, and whether a member's dynamic roles mean
+  anything for access to a node. The connector does not evaluate dynamic
+  permissions; the route exists in `endpoints.py` and is unused on purpose.
+* **Whether a member's groups come back complete.** `memberof` accepts `page` and
+  `limit` but publishes no paging block, so completeness is inferred from a short
+  page and reported (`groups_complete`). Mirror mode says so in a denial reason
+  rather than presenting an under-grant as an answer.
 
 The client accepts the older `results.collection` envelope as well as the 26.4
 shapes, and treats anything it cannot read as a `protocol_error` with the URL
-attached - never as "no results".
+attached - never as "no results". That distinction is what keeps an unreadable
+answer from moving the sync cursor.
 
 ## Honest limits
 
@@ -307,12 +371,14 @@ them.
    [docs/live-instance-checklist.md](docs/live-instance-checklist.md) lists, in
    order, the calls to confirm first and what a mismatch means. Each one is a
    single `curl` and, at most, a one-line change.
-2. **The LQL `where` syntax is verified only where OpenText documents it.** The
-   specification shows `where` as an LQL clause (its own example is
-   `test or OTSubType: 189`) and lists `OTLocation` among the regions; the
-   delta sync's `{OTModifiedDate:<from>..<to>}` form is the widely used one from
-   OpenText's forums, not from the specification. If it does not filter on your
-   release, delta sync degrades to the full walk - `cs_sync_status` says so.
+2. **The delta sync's date clause is the one thing not in the 26.4 document.**
+   The specification shows `where` as an LQL clause (its own example is
+   `test or OTSubType: 189`) and `OTLocation` appears in it, but no modified-date
+   region does. The default follows OpenText's LQL form
+   (`{OTModifyDate:(QLRANGE "YYYYMMDD ~ YYYYMMDD")}`) and is overridable with
+   `CSM_SYNC_DELTA_WHERE`. If it does not filter on your release the pass records
+   the error and keeps the cursor, so the mirror reports itself stale instead of
+   silently claiming to be current.
 3. **Mirror mode needs member ids on 26.4.** An ACL entry carries `right_id` and
    no name, so `CSM_IDENTITY_USER` alone cannot match an entry. Set
    `CSM_IDENTITY_ID` (and `CSM_IDENTITY_GROUP_IDS`, or `CSM_IDENTITY_GROUPS`
@@ -335,7 +401,7 @@ them.
 ## Tests
 
 ```bash
-python -m pytest -q                       # 159 tests, ~45s
+python -m pytest -q                       # 179 tests, ~45s
 python -m pytest -q -m "not slow"         # skip the subprocess test
 python -m pytest -q --cov=content_server_mcp --cov-report=term-missing
 ```

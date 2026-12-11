@@ -62,6 +62,7 @@ class NodeVersion:
     description: str | None = None
     created_at: str | None = None
     created_by: str | None = None
+    owner_id: int | None = None
     size: int | None = None
     mime_type: str | None = None
     rendition_types: tuple[str, ...] = ()
@@ -75,6 +76,7 @@ class NodeVersion:
                 "description": self.description,
                 "created_at": self.created_at,
                 "created_by": self.created_by,
+                "owner_id": self.owner_id,
                 "size": self.size,
                 "mime_type": self.mime_type,
                 "rendition_types": list(self.rendition_types),
@@ -116,8 +118,12 @@ class PermissionEntry:
     deployment that expands the entry upstream can still supply it. When the
     upstream does not send a name, ``name`` falls back to the numeric id.
 
-    ``kind`` is ``user``, ``group`` or ``public``; ``rights`` are lower-cased
-    Content Server right names (``see``, ``see_contents``, ...).
+    ``kind`` is kept exactly as Content Server sends it: ``owner``, ``group``,
+    ``public`` or ``custom``, the four values the 26.4 schema enumerates. It is
+    not collapsed to "user", because an owner grant and an explicitly assigned
+    grant are different things and a log line that cannot tell them apart is a log
+    line an operator cannot act on. ``rights`` are lower-cased Content Server
+    right names (``see``, ``see_contents``, ...).
     """
 
     name: str
@@ -163,18 +169,26 @@ class AuditEvent:
     """One audit row.
 
     Content Server 26.4 returns ``{"audit_date", "event_type", "id", "user_id",
-    "target_user_id", "audit_name", ...}``: the event type is an integer whose
-    enum is not published, and the actor is a user **id**. Both are passed
-    through unchanged (as strings) rather than translated into names this
-    connector cannot verify.
+    "target_user_id", "audit_name", ...}``. Three things are easy to get wrong and
+    are pinned here:
+
+    * ``id`` is **the node the record belongs to**, not an event id ("The node ID
+      (which these audit records belong to)"). It is never used as an event id.
+    * ``event_type`` is an integer whose enum the specification does not publish,
+      so it is passed through as an integer rather than mapped to a name this
+      connector cannot verify.
+    * the actor is a user **id**; ``audit_name`` is the separate human-readable
+      audit name and is kept apart from it.
+
+    The 26.4 audit row carries no unique event id, so none is invented.
     """
 
     node_id: int
-    event_type: str
+    event_type: int | None
     occurred_at: str
     user: str | None = None
     version_number: int | None = None
-    event_id: int | None = None
+    audit_name: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return _clean(
@@ -184,7 +198,7 @@ class AuditEvent:
                 "occurred_at": self.occurred_at,
                 "user": self.user,
                 "version_number": self.version_number,
-                "event_id": self.event_id,
+                "audit_name": self.audit_name,
             }
         )
 
@@ -242,10 +256,13 @@ class SyncStats:
     added: int = 0
     updated: int = 0
     deleted: int = 0
+    moved: int = 0
+    unverified: int = 0
     pages: int = 0
     errors: list[str] = field(default_factory=list)
     complete: bool = True
     cursor: str | None = None
+    window: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return _clean(
@@ -257,9 +274,12 @@ class SyncStats:
                 "added": self.added,
                 "updated": self.updated,
                 "deleted": self.deleted,
+                "moved": self.moved,
+                "unverified": self.unverified,
                 "pages": self.pages,
                 "errors": self.errors,
                 "complete": self.complete,
                 "cursor": self.cursor,
+                "window": self.window,
             }
         )

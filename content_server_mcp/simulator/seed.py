@@ -21,6 +21,8 @@ CONTRACTS = 2002
 ENGINEERING = 2003
 HR = 2004
 DRAWINGS = 2005
+ARCHIVE = 2006
+SINGLE_ITEM = 2007
 
 
 def _days_ago(days: int) -> str:
@@ -141,6 +143,39 @@ def build_repository() -> Repository:
             owner="bob",
             created_at=_days_ago(350),
             modified_at=_days_ago(3),
+        )
+    )
+
+    # Envelopes the child listing has to survive: a folder with no children and a
+    # folder with exactly one. The published schema's ``results.data`` object looks
+    # like "one child", and a parser that trusts it would report the second folder
+    # as a single node and the first as nothing at all.
+    repository.add_node(
+        SimNode(
+            id=ARCHIVE,
+            name="Archive",
+            type=0,
+            subtype=0,
+            parent_id=ROOT,
+            container=True,
+            owner="admin",
+            created_at=_days_ago(340),
+            modified_at=_days_ago(9),
+            acl=everyone,
+        )
+    )
+    repository.add_node(
+        SimNode(
+            id=SINGLE_ITEM,
+            name="Single Item",
+            type=0,
+            subtype=0,
+            parent_id=ROOT,
+            container=True,
+            owner="admin",
+            created_at=_days_ago(330),
+            modified_at=_days_ago(8),
+            acl=everyone,
         )
     )
 
@@ -323,6 +358,56 @@ def build_repository() -> Repository:
         created_by="admin",
         created_at=_days_ago(4),
         renditions={"pdf": ("application/pdf", _pdf("salary bands"))},
+    )
+
+    repository.add_node(
+        SimNode(
+            id=3009,
+            name="Only Item.pdf",
+            type=144,
+            subtype=0,
+            parent_id=SINGLE_ITEM,
+            container=False,
+            owner="admin",
+            created_at=_days_ago(80),
+            modified_at=_days_ago(12),
+        )
+    )
+    repository.add_version(
+        3009,
+        name="Only Item.pdf",
+        size=12_288,
+        mime_type="application/pdf",
+        created_by="admin",
+        created_at=_days_ago(12),
+        renditions={"pdf": ("application/pdf", _pdf("only item"))},
+    )
+
+    # A hidden node: 26.4 leaves these out of a child listing unless the caller
+    # passes show_hidden, which is exactly the difference between "hidden" and
+    # "deleted" that the mirror has to get right.
+    repository.add_node(
+        SimNode(
+            id=3010,
+            name="Draft Policy (hidden).pdf",
+            type=144,
+            subtype=0,
+            parent_id=POLICIES,
+            container=False,
+            owner="admin",
+            created_at=_days_ago(40),
+            modified_at=_days_ago(11),
+            hidden=True,
+        )
+    )
+    repository.add_version(
+        3010,
+        name="Draft Policy (hidden).pdf",
+        size=8_192,
+        mime_type="application/pdf",
+        created_by="admin",
+        created_at=_days_ago(11),
+        renditions={"pdf": ("application/pdf", _pdf("draft policy"))},
     )
 
     repository.add_node(

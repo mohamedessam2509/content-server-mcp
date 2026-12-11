@@ -81,6 +81,7 @@ class SimNode:
     created_at: str = field(default_factory=_now)
     acl: tuple[AclEntry, ...] = ()
     versions: list[Version] = field(default_factory=list)
+    hidden: bool = False
 
 
 @dataclass
@@ -107,6 +108,17 @@ class Faults:
     audit_disabled: bool = False
     deny_search: bool = False
     fail_requests: dict[int, int] = field(default_factory=dict)
+    # The published 26.4 schema puts a folder's children in a single
+    # ``results.data`` object, while OpenText's own client shows two children as
+    # ``results[]``. The connector has to survive either, so the simulator can
+    # answer in either.
+    children_envelope: str = "array"  # array | single
+    # The rendition list is documented as a top-level ``data[]`` in the schema and
+    # as ``results.data`` (list, or object when filtered) in the operation text.
+    rendition_envelope: str = "top"  # top | results | results-object
+    # An answer with no envelope the client knows: what a proxy, a version skew or
+    # a WAF interstitial looks like from the inside.
+    garbled_search: bool = False
 
 
 class Repository:
@@ -227,15 +239,26 @@ class Repository:
 
     # ---- queries ------------------------------------------------------
 
-    def children(self, node_id: int, user: str) -> list[SimNode]:
-        kids = [node for node in self.nodes.values() if node.parent_id == node_id]
+    def children(self, node_id: int, user: str, *, include_hidden: bool = False) -> list[SimNode]:
+        """Children of a container, hidden ones included only when asked for.
+
+        26.4 hides objects unless the caller passes ``show_hidden``, so this is the
+        difference the sync engine has to get right: a walk that forgets the flag
+        sees a smaller tree than the server holds and reads the difference as
+        deletions.
+        """
+        kids = [
+            node
+            for node in self.nodes.values()
+            if node.parent_id == node_id and (include_hidden or not node.hidden)
+        ]
         return sorted(
             (node for node in kids if self.can(user, node.id)), key=lambda node: node.name
         )
 
     def subtree(self, node_id: int, user: str) -> list[SimNode]:
         found: list[SimNode] = []
-        for node in self.children(node_id, user):
+        for node in self.children(node_id, user, include_hidden=True):
             found.append(node)
             if node.container:
                 found.extend(self.subtree(node.id, user))
@@ -244,11 +267,13 @@ class Repository:
     def search(self, *, user: str, where: str | None = None) -> list[SimNode]:
         """Evaluate the subset of LQL this simulator supports.
 
-        Supported: ``OTName:<text>`` (substring), ``OTModifiedDate:<from>..<to>``
-        (open ended on either side), ``OTLocation:<id>`` (the node and everything
-        below it), ``OTSubType:<n>``, and any remaining bare words as full text
-        that must all appear in the name or description. Clauses are ANDed, which
-        is what the connector sends.
+        Supported: ``OTName:<text>`` (substring),
+        ``OTModifyDate:(QLRANGE "YYYYMMDD ~ YYYYMMDD")`` (the bounded window the
+        sync engine sends), ``OTModifyDate:(> YYYYMMDD)``, the older
+        ``OTModifiedDate:<from>..<to>``, ``OTLocation:<id>`` (the node and
+        everything below it), ``OTSubType:<n>``, and any remaining bare words as
+        full text that must all appear in the name or description. Clauses are
+        ANDed, which is what the connector sends.
         """
         where = (where or "").strip()
         candidates = list(self.nodes.values())
@@ -263,16 +288,28 @@ class Repository:
             name_like = match.group(1).strip("*").lower()
         since: str | None = None
         until: str | None = None
-        match = re.search(r"OTModifiedDate:\s*([^}\s]*)\.\.([^}\s]*)", where)
+        match = re.search(
+            r"OTModifyDate\s*:\s*\(?\s*QLRANGE\s*[\"']?([0-9]{8})\s*~\s*([0-9]{8})", where
+        )
         if match:
-            since = match.group(1).strip() or None
-            until = match.group(2).strip() or None
+            since, until = match.group(1), match.group(2)
+        else:
+            match = re.search(r"OTModifyDate\s*:\s*\(?\s*>\s*([0-9]{8})", where)
+            if match:
+                since = match.group(1)
+            else:
+                match = re.search(r"OTModifiedDate:\s*([^}\s]*)\.\.([^}\s]*)", where)
+                if match:
+                    since = match.group(1).strip() or None
+                    until = match.group(2).strip() or None
         subtype: int | None = None
         match = re.search(r"OTSubType:\s*(\d+)", where)
         if match:
             subtype = int(match.group(1))
         text = where
         for pattern in (
+            r"OTModifyDate\s*:\s*\(?\s*QLRANGE[^)]*\)?",
+            r"OTModifyDate\s*:\s*\(?\s*>\s*[0-9]{8}\s*\)?",
             r"OTLocation:\s*\d+",
             r"OTName:\s*[^\s}]+",
             r"OTModifiedDate:\s*[^}\s]*\.\.[^}\s]*",
@@ -289,9 +326,9 @@ class Repository:
         for node in candidates:
             if not self.can(user, node.id):
                 continue
-            if since and node.modified_at < since:
+            if since and _ymd(node.modified_at) < since:
                 continue
-            if until and node.modified_at > until:
+            if until and _ymd(node.modified_at) > until:
                 continue
             if name_like and name_like not in node.name.lower():
                 continue
@@ -318,18 +355,27 @@ class Repository:
 _EVENT_TYPES = {"add": 1, "addversion": 2, "update": 3, "delete": 4}
 
 
+def _ymd(stamp: str) -> str:
+    """``YYYYMMDD`` for an ISO timestamp, the granularity LQL date regions take."""
+    try:
+        return datetime.fromisoformat(stamp.replace("Z", "+00:00")).strftime("%Y%m%d")
+    except ValueError:
+        return stamp[:10].replace("-", "")
+
+
 def _acl_type(entry: AclEntry, node: SimNode) -> str:
     """The ``type`` a 26.4 permission entry carries.
 
-    Only ``owner`` appears in the published schema example; a group entry, a
-    public entry and an assigned user entry are this simulator's reading of what
-    a Content Server ACL contains.
+    The schema enumerates exactly four: ``owner``, ``group``, ``public`` and
+    ``custom``. An explicitly assigned user is ``custom`` - a grant to one member,
+    which is not the same thing as the owner grant and not the same thing as the
+    public grant.
     """
     if entry.kind == "public":
         return "public"
     if entry.kind == "group":
         return "group"
-    return "owner" if entry.name == node.owner else "user"
+    return "owner" if entry.name == node.owner else "custom"
 
 
 def _paginate(items: list[Any], page: int, limit: int) -> tuple[list[Any], bool]:
@@ -354,6 +400,15 @@ def _paging(page: int, limit: int, total: int) -> dict[str, Any]:
         "range_max": min(page * limit, total),
         "total_count": total,
     }
+
+
+def _version_paging(page: int, limit: int, total: int) -> dict[str, Any]:
+    """``versions_V2Paging``: ``limit``, ``page`` and ``page_total`` - no total_count.
+
+    The versions block is a narrower schema than the node lists, and a client that
+    only knew ``total_count`` would report zero versions for a node that has three.
+    """
+    return {"limit": limit, "page": page, "page_total": _page_total(total, limit)}
 
 
 def _links() -> dict[str, Any]:
@@ -593,7 +648,7 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
                 self._handle_current_user(user)
                 return
             if path == "/api/v2/members/memberof":
-                self._handle_memberof(user)
+                self._handle_memberof(user, query)
                 return
             if self._handle_node_route(path, query, user):
                 return
@@ -626,8 +681,17 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
                 }
             )
 
-        def _handle_memberof(self, user: str) -> None:
-            """``GET /api/v2/members/memberof`` - the user's groups, as members."""
+        def _handle_memberof(self, user: str, query: dict[str, list[str]]) -> None:
+            """``GET /api/v2/members/memberof`` - the user's groups, as members.
+
+            The call takes ``page`` and ``limit`` and its published schema has no
+            paging block, so a client can only know it reached the end by getting a
+            short page.
+            """
+            page = max(1, int((query.get("page") or ["1"])[0] or 1))
+            limit = max(1, int((query.get("limit") or ["100"])[0] or 100))
+            all_groups = list(server.repository.groups_for(user))
+            window, _ = _paginate(all_groups, page, limit)
             groups = [
                 {
                     "data": {
@@ -636,7 +700,7 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
                         )
                     }
                 }
-                for group in server.repository.groups_for(user)
+                for group in window
             ]
             self._json({"results": groups, "links": _links()})
 
@@ -657,6 +721,11 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
                 # 26.4 does not document these; a server that ignored them is
                 # exactly what this connector used to depend on.
                 self._error(400, "query/regions are not part of the 26.4 search contract")
+                return
+            if server.faults.garbled_search:
+                # No results/collection/data key at all: the shape a proxy
+                # interstitial or a version skew produces.
+                self._json({"items": [], "meta": {"truncated": True}})
                 return
             results = server.repository.search(user=user, where=where)
             window, _ = _paginate(results, page, limit)
@@ -707,18 +776,28 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
                     return True
                 page = max(1, int((query.get("page") or ["1"])[0] or 1))
                 limit = max(1, int((query.get("limit") or ["100"])[0] or 100))
-                kids = repository.children(node_id, user)
+                show_hidden = (query.get("show_hidden") or ["false"])[0].lower() in {
+                    "true",
+                    "1",
+                    "yes",
+                }
+                kids = repository.children(node_id, user, include_hidden=show_hidden)
                 window, _ = _paginate(kids, page, limit)
-                self._json(
-                    {
-                        "results": [
-                            {"data": node_payload(node, repository, include_versions=want_versions)}
-                            for node in window
-                        ],
-                        "collection": {"paging": _paging(page, limit, len(kids))},
-                        "links": _links(),
-                    }
-                )
+                records = [
+                    {"data": node_payload(node, repository, include_versions=want_versions)}
+                    for node in window
+                ]
+                body: dict[str, Any] = {
+                    "collection": {"paging": _paging(page, limit, len(kids))},
+                    "links": _links(),
+                }
+                if server.faults.children_envelope == "single":
+                    # The shape the published schema declares: one data object, and
+                    # nothing in it says how many children the folder really has.
+                    body["results"] = {"data": records[0]["data"]} if records else {}
+                else:
+                    body["results"] = records
+                self._json(body)
                 return True
 
             match = re.fullmatch(r"/api/v2/nodes/(\d+)/versions", path)
@@ -744,7 +823,7 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
                             {"data": {"versions": _version_properties(version, node)}}
                             for version in window
                         ],
-                        "collection": [{"paging": [_paging(page, limit, len(versions))]}],
+                        "collection": [{"paging": [_version_paging(page, limit, len(versions))]}],
                         "links": _links(),
                     }
                 )
@@ -769,24 +848,33 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
                         f"Unable to get node rendition, Invalid version number '{version_number}'.",
                     )
                     return True
-                self._json(
+                rendition_records: list[dict[str, Any]] = [
                     {
-                        "data": [
-                            {
-                                "id": node_id,
-                                "version_number": version_number,
-                                "rendition_type": kind,
-                                "mime_type": mime,
-                                "file_size": len(payload),
-                                "file_type": mime,
-                                "modify_date": version.created_at,
-                                "create_date": version.created_at,
-                                "owner_id": repository.member_id(version.created_by),
-                            }
-                            for kind, (mime, payload) in version.renditions.items()
-                        ]
+                        "id": node_id,
+                        "version_number": version_number,
+                        "rendition_type": kind,
+                        "mime_type": mime,
+                        "file_name": f"{node.name}.{kind}",
+                        "file_size": len(payload),
+                        "file_type": mime,
+                        "modify_date": version.created_at,
+                        "create_date": version.created_at,
+                        "owner_id": repository.member_id(version.created_by),
                     }
-                )
+                    for kind, (mime, payload) in version.renditions.items()
+                ]
+                envelope = server.faults.rendition_envelope
+                if envelope == "results":
+                    self._json({"results": {"data": rendition_records}, "links": _links()})
+                elif envelope == "results-object":
+                    self._json(
+                        {
+                            "results": {"data": rendition_records[0] if rendition_records else {}},
+                            "links": _links(),
+                        }
+                    )
+                else:
+                    self._json({"data": rendition_records})
                 return True
 
             match = re.fullmatch(r"/api/v2/nodes/(\d+)/versions/(\d+)/renditions/content", path)
@@ -846,8 +934,11 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
                             "data": {
                                 "audit": [
                                     {
-                                        "id": index,
-                                        "audit_date": event.occurred_at,
+                                        # ``id`` is the node the record belongs to,
+                                        # not an event id - the schema says so, and
+                                        # the response carries no event id at all.
+                                        "id": node_id,
+                                        "audit_date": event.occurred_at[:10],
                                         "event_type": _EVENT_TYPES.get(event.event_type, 0),
                                         "user_id": repository.member_id(event.user),
                                         "target_user_id": 0,
@@ -873,20 +964,28 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
                 if not repository.can(user, node_id):
                     self._error(403, "access denied")
                     return True
+                entries = repository.effective_acl(node_id)
+                page = max(1, int((query.get("page") or ["1"])[0] or 1))
+                limit = max(1, int((query.get("limit") or ["100"])[0] or 100))
+                window, _ = _paginate(list(entries), page, limit)
                 self._json(
                     {
-                        "results": {
-                            "data": {
-                                "permissions": [
-                                    {
-                                        "permissions": ",".join(entry.rights),
-                                        "right_id": repository.acl_member_id(entry),
-                                        "type": _acl_type(entry, node),
-                                    }
-                                    for entry in repository.effective_acl(node_id)
-                                ]
+                        # permissions_V2ResponsePermissions: results[] of
+                        # data.permissions[], with no paging block published.
+                        "results": [
+                            {
+                                "data": {
+                                    "permissions": [
+                                        {
+                                            "permissions": ",".join(entry.rights),
+                                            "right_id": repository.acl_member_id(entry),
+                                            "type": _acl_type(entry, node),
+                                        }
+                                        for entry in window
+                                    ]
+                                }
                             }
-                        },
+                        ],
                         "links": _links(),
                     }
                 )

@@ -8,8 +8,9 @@ for every call:
 * ``{"results": [{"data": {"properties": {...}}}, ...]}``    - a list (search, subnodes)
 * ``{"results": [{"data": {"versions": {...}}}, ...]}``      - versions
 * ``{"results": {"data": {"audit": [...]}}}``                - audit
-* ``{"results": {"data": {"permissions": [...]}}}``          - node permissions
-* ``{"data": [{...}, ...]}``                                  - renditions
+* ``{"results": [{"data": {"permissions": [...]}}]}``        - node permissions
+* ``{"data": [{...}, ...]}`` and ``{"results": {"data": [...]}}`` - renditions,
+  because 26.4 documents the list one way in its schema and another in its prose
 * ``{"collection": {"paging": {"total_count": n}}}``         - paging, on most list calls
 
 A release that answers in the older v1-style ``{"results": {"collection":
@@ -17,7 +18,9 @@ A release that answers in the older v1-style ``{"results": {"collection":
 page of results over an envelope difference is worse than one that accepts both.
 Anything else is a ``ProtocolError`` with the URL and status attached, because
 "the server answered something we cannot read" must not look like "there are no
-documents" to an agent.
+documents" to an agent. That distinction is load-bearing for the sync engine: an
+empty result is "nothing changed", an unreadable one is "I do not know", and only
+the first of those may move a cursor forward.
 
 Read-only by construction: this client has no create/update/delete methods. See
 ``ReadOnlyViolation`` in errors.py for the reasoning.
@@ -28,7 +31,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -81,6 +84,14 @@ _VERSION_COUNT_KEYS = ("version_count", "versions_count", "num_versions")
 # than 10,000 versions is a modelling problem, not something to page through
 # inside a tool call.
 MAX_VERSION_PAGES = 100
+# Group membership and node ACLs are paged without a published paging block, so
+# they are followed until a short page and bounded here.
+MAX_GROUP_PAGES = 50
+MAX_ACL_PAGES = 50
+
+# The envelopes this client knows how to read. A response carrying none of them is
+# a protocol error, not an empty result.
+_ENVELOPE_KEYS = ("results", "collection", "data")
 
 
 def _first(payload: dict[str, Any], keys: Iterable[str]) -> Any:
@@ -120,6 +131,28 @@ def unwrap(payload: Any) -> dict[str, Any]:
     if isinstance(results, dict):
         return results
     return payload
+
+
+def require_results_envelope(
+    payload: Any, call: str, *, keys: Sequence[str] = _ENVELOPE_KEYS
+) -> None:
+    """Refuse a response that carries none of the envelopes this client reads.
+
+    An empty list is an answer; a body with no ``results``, ``collection`` or
+    ``data`` key is not. Without this check an unrecognised envelope reads as
+    "nothing matched", and the sync engine would record "nothing changed" and move
+    its cursor forward instead of reporting a protocol error.
+    """
+    if not isinstance(payload, dict):
+        raise ProtocolError(
+            f"{call} answered with {type(payload).__name__}, not a JSON object",
+            details={"call": call},
+        )
+    if not any(key in payload for key in keys):
+        raise ProtocolError(
+            f"{call} answered without a recognised results envelope",
+            details={"call": call, "keys": sorted(payload)},
+        )
 
 
 def _data_of(item: Any) -> dict[str, Any]:
@@ -194,6 +227,49 @@ def block_items(payload: Any, key: str) -> list[dict[str, Any]]:
             take(data.get(key))
     if not found:
         take(payload.get(key))
+    return found
+
+
+def rendition_items(payload: Any) -> list[dict[str, Any]]:
+    """Rendition records from whichever envelope this release used.
+
+    26.4 documents the rendition list three ways, and a given release picks one:
+
+    * ``{"data": [{...}, ...]}``                 - the 200 response schema
+    * ``{"results": {"data": [{...}, ...]}}``    - the operation text, unfiltered
+    * ``{"results": {"data": {...}}}``           - the operation text, filtered by
+      ``rendition_type``
+
+    The v2 list shape ``{"results": [{"data": [...]}, ...]}`` is read as well. A
+    parser that knew only the first would report "no renditions" for a server that
+    answered in the second, which reads to an agent as "this document has no
+    preview" rather than "I could not read the answer".
+    """
+    if not isinstance(payload, dict):
+        return []
+    found: list[dict[str, Any]] = []
+
+    def take(value: Any) -> None:
+        if isinstance(value, dict):
+            if "rendition_type" in value or "file_name" in value:
+                found.append(value)
+        elif isinstance(value, list):
+            for item in value:
+                take(_data_of(item))
+
+    results = payload.get("results")
+    if isinstance(results, dict):
+        take(results.get("data"))
+        if not found:
+            take(results.get("collection"))
+    elif isinstance(results, list):
+        for item in results:
+            data = item.get("data") if isinstance(item, dict) else None
+            take(data if data is not None else item)
+    if not found:
+        take(payload.get("data"))
+    if not found:
+        take(payload.get("collection"))
     return found
 
 
@@ -351,60 +427,93 @@ class ContentServerClient:
     def whoami(self) -> dict[str, Any]:
         """Return the acting identity as Content Server reports it.
 
-        26.4 answers ``GET /api/v1/auth`` with the member object of the session
-        (``results``-less ``{"data": {...}}``): ``id``, ``name`` (the login) and
-        ``display_name``. It does **not** include group membership, so the groups
-        are read from ``GET /api/v2/members/memberof`` - and if that call is not
-        permitted for this identity, the answer says so with an empty list rather
-        than inventing membership.
+        26.4 answers ``GET /api/v1/auth`` with ``{"data": {...}}``: ``id``,
+        ``name`` (the login) and ``display_name``. The ``fields`` projection this
+        call documents is a top-level one (``fields=data``); the response has no
+        top-level ``properties`` field, so ``fields=properties`` - which is a *node*
+        projection - selected nothing and belongs on a node call, not here. The
+        projection is omitted entirely rather than guessed at.
+
+        Group membership is a second call, ``GET /api/v2/members/memberof``, which
+        takes ``page`` and ``limit`` and publishes no paging block. It is read page
+        by page and the answer says whether the list is complete: a mirror that
+        matched a partial group list denies access the identity really has, and
+        calling that list complete is how a silent under-grant starts.
         """
         try:
-            response = self.transport.get(
-                self.endpoints.auth, params=[("fields", self.node_fields)]
-            )
+            response = self.transport.get(self.endpoints.auth)
         except NotFound as exc:
             raise CapabilityUnsupported(
                 "whoami",
                 "this Content Server does not expose GET /api/v1/auth; "
                 "set CSM_IDENTITY_USER instead",
             ) from exc
-        props = properties_of(single(response.json()))
-        user = _first(props, ("name", "login", "user_name", "user"))
+        body = response.json()
+        require_results_envelope(body, "GET /api/v1/auth", keys=("data",))
+        data = body.get("data")
+        if not isinstance(data, dict):
+            raise ProtocolError(
+                "GET /api/v1/auth answered without a data object",
+                details={"keys": sorted(body)},
+            )
+        user = _first(data, ("name", "login", "user_name", "user"))
         groups: list[str] = []
         group_ids: list[int] = []
+        groups_complete = False
         groups_error: str | None = None
         try:
-            groups, group_ids = self.list_groups()
+            groups, group_ids, groups_complete = self.list_groups()
         except ConnectorError as exc:
             groups_error = exc.code
         return {
             "user": user,
-            "display_name": _first(props, ("display_name", "full_name", "name")),
+            "display_name": _first(data, ("display_name", "full_name", "name")),
             "groups": groups,
             "group_ids": group_ids,
-            "id": _as_int(_first(props, _ID_KEYS)),
+            "groups_complete": groups_complete,
+            "id": _as_int(_first(data, _ID_KEYS)),
             "groups_error": groups_error,
         }
 
-    def list_groups(self) -> tuple[list[str], list[int]]:
-        """Groups of the authenticated user, as ``(names, ids)``.
+    def list_groups(
+        self, *, page_size: int = 100, max_pages: int = MAX_GROUP_PAGES
+    ) -> tuple[list[str], list[int], bool]:
+        """Groups of the authenticated user, as ``(names, ids, complete)``.
 
-        ``GET /api/v2/members/memberof`` returns member objects for each group.
-        Both the name and the id are kept: 26.4 ACL entries identify a member by
-        id, so the ids are what mirror mode can match on.
+        ``GET /api/v2/members/memberof`` returns ``results[].data.properties``
+        member objects and accepts ``page`` and ``limit``; its published schema has
+        no paging block, so pages are followed until one comes back short, and the
+        caller is told whether that happened before the page budget ran out.
         """
-        response = self.transport.get(self.endpoints.member_groups)
         names: list[str] = []
         ids: list[int] = []
-        for item in node_items(response.json()):
-            props = properties_of(item)
-            name = _first(props, _NAME_KEYS)
-            if name:
-                names.append(str(name))
-            member_id = _as_int(_first(props, _ID_KEYS))
-            if member_id is not None:
-                ids.append(member_id)
-        return names, ids
+        page = 1
+        while True:
+            response = self.transport.get(
+                self.endpoints.member_groups,
+                params=[("page", str(page)), ("limit", str(page_size))],
+            )
+            payload = response.json()
+            require_results_envelope(payload, "GET /api/v2/members/memberof")
+            items = node_items(payload)
+            for item in items:
+                props = properties_of(item)
+                name = _first(props, _NAME_KEYS)
+                if name:
+                    names.append(str(name))
+                member_id = _as_int(_first(props, _ID_KEYS))
+                if member_id is not None:
+                    ids.append(member_id)
+            if len(items) < page_size:
+                return names, ids, True
+            page += 1
+            if page > max_pages:
+                logger.warning(
+                    "GET /api/v2/members/memberof still returns full pages after %s pages; "
+                    "treating the group list as incomplete",
+                    max_pages,
+                )
+                return names, ids, False
 
     # ---- nodes --------------------------------------------------------
 
@@ -431,15 +540,34 @@ class ContentServerClient:
         response = self.transport.get(node_path(self.endpoints, node_id), params=params)
         return single(response.json())
 
-    def list_children(self, node_id: int, *, page: int = 1, limit: int = 100) -> SearchPage:
+    def list_children(
+        self, node_id: int, *, page: int = 1, limit: int = 100, show_hidden: bool = True
+    ) -> SearchPage:
+        """One page of a container's children.
+
+        ``show_hidden`` defaults to on and is not cosmetic. The mirror treats a
+        child that is missing from this listing as gone, and 26.4 leaves hidden
+        objects out unless the caller asks for them (``show_hidden`` is a
+        documented query parameter on this call). Listing without it would
+        tombstone every hidden node below the sync root.
+
+        26.4 publishes this response with ``results`` as a single object
+        (``results.data``) and ``collection.paging`` for the paging block, while
+        OpenText's own client library shows two children as
+        ``results[].data.properties``. Both are read, because the published schema
+        is not evidence that a folder with two children returns one.
+        """
         params: list[tuple[str, str]] = [
             ("fields", self.node_fields),
             ("fields", "versions.element(0)"),
             ("page", str(page)),
             ("limit", str(limit)),
         ]
+        if show_hidden:
+            params.append(("show_hidden", "true"))
         response = self.transport.get(children_path(self.endpoints, node_id), params=params)
         payload = response.json()
+        require_results_envelope(payload, "GET /api/v2/nodes/{id}/nodes")
         nodes = tuple(node_from(item) for item in node_items(payload))
         return _page(payload, nodes, page=page, limit=limit)
 
@@ -450,35 +578,37 @@ class ContentServerClient:
         where: str | None = None,
         parent_id: int | None = None,
         sort: str | None = None,
-        select: str | None = None,
+        select: Sequence[str] | str | None = None,
         page: int = 1,
         limit: int = 25,
     ) -> SearchPage:
         """Run a v2 search.
 
         26.4 documents ``POST /v2/search`` with a form body of ``where`` (an LQL
-        clause), ``sort``, ``page``, ``limit``, ``select`` and the search-mode
-        knobs. There is no ``query`` parameter and no ``regions`` parameter: free
-        text belongs *inside* the LQL clause (the spec's own example is
-        ``test or OTSubType: 189``), and a folder scope is the ``OTLocation``
-        region, also inside the clause. Sending ``query``/``regions`` as separate
-        form fields, as this connector used to, is what an older GET-style search
-        accepted and what 26.4 does not document.
+        clause), ``sort``, ``page``, ``limit`` and ``select``. ``select`` is a
+        *list of region names* (``OTName``, ``OTFileSize``, ...) and is sent as a
+        repeated form field; it is not one free-form string. There is no ``query``
+        parameter and no ``regions`` parameter: free text belongs inside the LQL
+        clause, and a folder scope is the ``OTLocation`` region, also inside the
+        clause. ``regions`` appears in the *response*, which is the other half of
+        this confusion.
         """
         limit = max(1, min(limit, self.settings.max_search_limit))
-        # Only documented body fields: page, limit, where, sort, select. `fields`
-        # is a *node* call parameter and is not part of the search contract, and
-        # the response carries `properties` either way.
-        form: dict[str, str] = {"page": str(page), "limit": str(limit)}
+        # Only documented body fields: page, limit, where, sort, select.
+        form: dict[str, str | list[str]] = {"page": str(page), "limit": str(limit)}
         clause = lql_where(query=query, where=where, parent_id=parent_id)
         if clause:
             form["where"] = clause
         if select:
-            form["select"] = select
+            regions = [select] if isinstance(select, str) else list(select)
+            cleaned = [region.strip() for region in regions if region and region.strip()]
+            if cleaned:
+                form["select"] = cleaned
         if sort:
             form["sort"] = sort
         response = self.transport.post_form(self.endpoints.search, form)
         payload = response.json()
+        require_results_envelope(payload, "POST /api/v2/search")
         nodes = tuple(node_from(item) for item in node_items(payload))
         return _page(payload, nodes, page=page, limit=limit)
 
@@ -488,11 +618,15 @@ class ContentServerClient:
         """Version history, oldest first.
 
         26.4 returns ``{"results": [{"data": {"versions": {...}}}, ...]}`` with
-        paging under ``collection[0].paging[0]``, so a single GET only ever
-        returns one page. ``order=asc`` asks for oldest first and the loop
-        follows ``page_total`` within a bounded number of pages; a node with more
-        versions than that is reported honestly in the docs rather than silently
-        truncated.
+        paging under ``collection[0].paging[0]`` as ``limit``, ``page`` and
+        ``page_total`` - note what is *not* there: no ``total_count``. ``order=asc``
+        asks for oldest first and the loop follows ``page_total`` within a bounded
+        number of pages.
+
+        A version's ``owner_id`` is the id of the version owner; the schema
+        publishes no creator name, so ``created_by`` stays empty unless something
+        upstream expands it. Mapping ``owner_id`` into a "created by" field would
+        invent an attribution.
         """
         versions: list[NodeVersion] = []
         page = 1
@@ -502,6 +636,7 @@ class ContentServerClient:
                 params=[("order", "asc"), ("page", str(page)), ("limit", "100")],
             )
             payload = response.json()
+            require_results_envelope(payload, "GET /api/v2/nodes/{id}/versions")
             items = block_items(payload, "versions")
             for props in items:
                 number = _as_int(_first(props, ("version_number", "version", "number")))
@@ -514,9 +649,8 @@ class ContentServerClient:
                         name=_first(props, _NAME_KEYS),
                         description=_first(props, _DESCRIPTION_KEYS),
                         created_at=_first(props, ("create_date", *_MODIFIED_KEYS)),
-                        created_by=_as_str(
-                            _first(props, ("created_by", "user_name", "owner_id", "owner"))
-                        ),
+                        created_by=_as_str(_first(props, ("created_by", "user_name"))),
+                        owner_id=_as_int(_first(props, ("owner_id", "owner_user_id"))),
                         size=_as_int(_first(props, _SIZE_KEYS)),
                         mime_type=_first(props, _MIME_KEYS),
                     )
@@ -539,16 +673,28 @@ class ContentServerClient:
     def list_renditions(self, node_id: int, version_number: int) -> tuple[Rendition, ...]:
         """Renditions of one version.
 
-        26.4 answers ``GET /v2/nodes/{id}/versions/{n}/renditions`` with the list
-        directly under ``data``, and each entry names its kind in
-        ``rendition_type``.
+        26.4 documents this list in two different shapes and does not say which a
+        given release emits: the response schema puts the records in a top-level
+        ``data[]``, while the operation text says ``results.data`` is a list when
+        unfiltered and a single object when ``rendition_type`` filters it. All of
+        them are read (:func:`rendition_items`), and the shape that arrived is
+        logged, so an unexpected envelope shows up in a log instead of as "this
+        document has no renditions".
         """
         response = self.transport.get(
             version_renditions_path(self.endpoints, node_id, version_number)
         )
         payload = response.json()
+        records = rendition_items(payload)
+        logger.debug(
+            "renditions for node %s v%s: %d record(s) from envelope %s",
+            node_id,
+            version_number,
+            len(records),
+            _rendition_envelope(payload),
+        )
         renditions: list[Rendition] = []
-        for props in block_items(payload, "data"):
+        for props in records:
             kind = _first(props, ("rendition_type", "type", "rendition_name", "name"))
             if not kind:
                 continue
@@ -605,44 +751,62 @@ class ContentServerClient:
 
     # ---- permissions and audit ----------------------------------------
 
-    def get_permissions(self, node_id: int) -> tuple[PermissionEntry, ...]:
+    def get_permissions(self, node_id: int, *, page_size: int = 100) -> tuple[PermissionEntry, ...]:
         """The node's ACL: default access plus assigned access.
 
         26.4 answers ``GET /v2/nodes/{id}/permissions`` with
-        ``{"results": {"data": {"permissions": [{"permissions": "see,see_contents",
-        "right_id": 12, "type": "owner"}]}}}``. Two things matter for the mirror:
+        ``{"results": [{"data": {"permissions": [ ... ]}}, ...]}``. An entry is
+        ``{"permissions": "see,see_contents", "right_id": 12, "type": "owner"}``:
 
-        * the rights are a **comma separated string**, not a list, so a parser
-          that only accepts a list reads every entry as "no rights" and a
-          fail-closed mirror then denies everything;
+        * the rights are a **comma separated string**, not a list, so a parser that
+          only accepts a list reads every entry as "no rights" and a fail-closed
+          mirror then denies everything;
         * the member is identified by ``right_id``. No name is returned, so the
-          entry's ``name`` is the id as a string and matching happens on the id.
+          entry's ``name`` is the id as a string and matching happens on the id;
+        * ``type`` is one of ``owner``, ``group``, ``public``, ``custom``. It is
+          kept exactly as sent: it says which kind of grant this is, and flattening
+          it to "user" threw that away.
 
-        The dedicated permissions call is used rather than ``fields=permissions``
-        on the node, because the published schema for the dedicated call states
-        the entry shape and the node field group does not.
+        The call takes ``page`` and ``limit`` and its published schema has no paging
+        block, so pages are followed until one comes back short. An ACL that cannot
+        be shown to be complete is not returned as if it were: a caller that treats
+        a partial ACL as the whole one under-grants silently, and the mirror must
+        fail closed on something it can see is incomplete.
         """
-        response = self.transport.get(node_permissions_path(self.endpoints, node_id))
-        payload = response.json()
         entries: list[PermissionEntry] = []
-        for item in block_items(payload, "permissions"):
-            right_id = _as_int(_first(item, ("right_id", "id", "member_id")))
-            kind = str(_first(item, ("type", "kind", "grantee_type")) or "user").lower()
-            if kind in {"owner", "member"}:
-                kind = "user"
-            name = _first(item, ("name", "member_name", "grantee", "owner"))
-            rights = _rights_from(item.get("permissions") or item.get("rights") or [])
-            if name is None and right_id is None:
-                continue
-            entries.append(
-                PermissionEntry(
-                    name=str(name) if name is not None else str(right_id),
-                    kind=kind,
-                    rights=rights,
-                    right_id=right_id,
-                )
+        page = 1
+        while True:
+            response = self.transport.get(
+                node_permissions_path(self.endpoints, node_id),
+                params=[("page", str(page)), ("limit", str(page_size))],
             )
-        return tuple(entries)
+            payload = response.json()
+            require_results_envelope(payload, "GET /api/v2/nodes/{id}/permissions")
+            items = block_items(payload, "permissions")
+            for item in items:
+                right_id = _as_int(_first(item, ("right_id", "id", "member_id")))
+                kind = str(_first(item, ("type", "kind", "grantee_type")) or "custom").lower()
+                name = _first(item, ("name", "member_name", "grantee", "owner"))
+                rights = _rights_from(item.get("permissions") or item.get("rights") or [])
+                if name is None and right_id is None:
+                    continue
+                entries.append(
+                    PermissionEntry(
+                        name=str(name) if name is not None else str(right_id),
+                        kind=kind,
+                        rights=rights,
+                        right_id=right_id,
+                    )
+                )
+            if len(items) < page_size:
+                return tuple(entries)
+            page += 1
+            if page > MAX_ACL_PAGES:
+                raise ProtocolError(
+                    f"permission list for node {node_id} still returns full pages after "
+                    f"{MAX_ACL_PAGES} pages; refusing to treat it as complete",
+                    details={"node_id": node_id, "pages": MAX_ACL_PAGES},
+                )
 
     def audit_events(
         self,
@@ -656,16 +820,24 @@ class ContentServerClient:
         """Audit rows for one node.
 
         26.4 answers ``GET /v2/nodes/{id}/audit`` with
-        ``{"results": {"data": {"audit": [{"audit_date", "event_type", "id",
-        "user_id", ...}]}}}``: the event type is an integer and the actor is a
-        user id, so both are passed through as strings instead of being mapped to
-        names this connector cannot resolve.
+        ``{"results": {"data": {"audit": [{...}]}}}``. In that row ``id`` is the
+        **node** the record belongs to ("The node ID (which these audit records
+        belong to)"), not an event id, and the response publishes no unique event
+        id at all - so none is invented. ``event_type`` is an integer whose enum is
+        not published and is passed through as one; ``audit_name`` is a separate
+        human-readable field.
+
+        ``where_audit_date_start`` / ``where_audit_date_end`` are OpenAPI *date*
+        values (``YYYY-MM-DD``), not timestamp filters: the schema says
+        ``format: date``. A caller passing a full timestamp would have it rejected
+        or silently truncated, so only a date is sent and the rest is compared
+        locally by whoever needs finer precision.
         """
         params: list[tuple[str, str]] = [("page", str(page)), ("limit", str(limit))]
         if since:
-            params.append(("where_audit_date_start", since))
+            params.append(("where_audit_date_start", _as_date(since)))
         if until:
-            params.append(("where_audit_date_end", until))
+            params.append(("where_audit_date_end", _as_date(until)))
         try:
             response = self.transport.get(audit_path(self.endpoints, node_id), params=params)
         except NotFound as exc:
@@ -674,21 +846,20 @@ class ContentServerClient:
                 "node audit is not available (auditing may be disabled on this Content Server)",
             ) from exc
         payload = response.json()
+        require_results_envelope(payload, "GET /api/v2/nodes/{id}/audit")
         events: list[AuditEvent] = []
         for props in block_items(payload, "audit"):
-            occurred = _first(props, ("audit_date", "date", "occurred_at", "modify_date"))
+            occurred = _first(props, ("audit_date", "date", "occurred_at"))
             if not occurred:
                 continue
-            raw_type = _first(props, ("event_type", "type", "audit_type"))
-            actor = _first(props, ("user_name", "user", "user_id", "performed_by"))
             events.append(
                 AuditEvent(
-                    node_id=node_id,
-                    event_type=str(raw_type) if raw_type is not None else "unknown",
+                    node_id=_as_int(_first(props, ("id",))) or node_id,
+                    event_type=_as_int(_first(props, ("event_type", "audit_type"))),
                     occurred_at=str(occurred),
-                    user=str(actor) if actor is not None else None,
+                    user=_as_str(_first(props, ("user_id", "user_name", "user", "performed_by"))),
                     version_number=_as_int(_first(props, ("version_number", "version"))),
-                    event_id=_as_int(_first(props, ("id", "audit_id"))),
+                    audit_name=_as_str(_first(props, ("audit_name",))),
                 )
             )
         return tuple(events)
@@ -735,35 +906,84 @@ def lql_where(
 ) -> str | None:
     """Build the LQL ``where`` clause 26.4 documents for a search.
 
-    The three things a caller can express are folded into one clause because
-    that is the only place the 26.4 search accepts them:
+    The three things a caller can express are folded into one clause because that
+    is the only place the 26.4 search accepts them:
 
     * ``where`` - Content Server syntax such as ``{OTName:contract}``;
     * ``query`` - free text, which LQL treats as full-text terms;
     * ``parent_id`` - the ``OTLocation`` region, which matches an item whose
       container path contains that node, so a folder search includes its
-      subfolders.
+      subfolders. That is a subtree scope, not a direct-children filter.
 
-    Clauses are joined with ``AND``. A ``where`` that itself contains an ``or``
-    is wrapped in parentheses first, so ``a OR b`` combined with a folder scope
-    cannot turn into ``a OR (b AND folder)``.
+    Every caller-supplied expression is grouped before anything is ANDed onto it.
+    ``where="OTName:a OR OTName:b"`` with a folder scope has to become
+    ``(OTName:a OR OTName:b) AND OTLocation:2000``; without the parentheses the
+    scope binds to the second branch alone and the search quietly returns hits from
+    the whole repository. The free-text term is grouped for the same reason: it is
+    LQL too, and a caller is allowed to send ``contract OR agreement``.
     """
     clauses: list[str] = []
     if where:
-        text = where.strip()
-        if _has_top_level_or(text):
-            text = f"({text})"
-        clauses.append(text)
+        clauses.append(_grouped(where.strip()))
     if query:
-        clauses.append(query.strip())
+        clauses.append(_grouped(query.strip()))
     if parent_id is not None:
         clauses.append(f"OTLocation:{parent_id}")
     return " AND ".join(clause for clause in clauses if clause) or None
 
 
+def _grouped(expression: str) -> str:
+    """Parenthesise an expression that carries a top-level ``OR``."""
+    return f"({expression})" if _has_top_level_or(expression) else expression
+
+
 def _has_top_level_or(text: str) -> bool:
     lowered = text.lower()
     return " or " in lowered or "||" in lowered
+
+
+def modify_date_clause(from_date: str, to_date: str, template: str) -> str:
+    """The modified-date clause for one bounded delta window.
+
+    No date-range region is documented anywhere in the 26.4 REST specification, so
+    this follows the region name and calendar-date form OpenText's own LQL material
+    uses - ``OTModifyDate``, ``YYYYMMDD``, the ``QLRANGE`` operator - and remains an
+    assumption until a live instance confirms it. That is exactly why the template
+    is configuration (``CSM_SYNC_DELTA_WHERE``) and why the sync pass treats an
+    unreadable answer as "unknown" rather than "nothing changed".
+    """
+    # Substituted, not formatted: the template carries LQL braces around the
+    # region name, which str.format would try to read as a field.
+    return template.replace("{from_date}", from_date).replace("{to_date}", to_date)
+
+
+def _as_date(value: str) -> str:
+    """The ``YYYY-MM-DD`` form an OpenAPI ``format: date`` parameter wants."""
+    text = value.strip()
+    if len(text) >= 10 and text[4] == "-" and text[7] == "-":
+        return text[:10]
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if len(digits) >= 8:
+        return f"{digits[0:4]}-{digits[4:6]}-{digits[6:8]}"
+    return text
+
+
+def _rendition_envelope(payload: Any) -> str:
+    """Name the envelope a rendition list arrived in, for the debug log."""
+    if not isinstance(payload, dict):
+        return "not-an-object"
+    results = payload.get("results")
+    if isinstance(results, dict):
+        data = results.get("data")
+        if isinstance(data, list):
+            return "results.data[]"
+        if isinstance(data, dict):
+            return "results.data{}"
+    if isinstance(results, list):
+        return "results[]"
+    if isinstance(payload.get("data"), list):
+        return "data[]"
+    return "unrecognised"
 
 
 def _rights_from(raw: Any) -> tuple[str, ...]:
@@ -820,9 +1040,12 @@ __all__ = [
     "block_items",
     "collection",
     "lql_where",
+    "modify_date_clause",
     "node_from",
     "node_items",
     "paging_info",
+    "rendition_items",
+    "require_results_envelope",
     "single",
     "unwrap",
 ]

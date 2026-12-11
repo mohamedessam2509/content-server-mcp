@@ -52,6 +52,12 @@ EDIT_PERMISSIONS = "edit_permissions"
 # it as a real entry rather than ignoring it, or public folders disappear.
 PUBLIC_KINDS = {"public", "everyone", "anonymous", "public_access"}
 
+# The four values the 26.4 permission-entry schema enumerates. An entry is matched
+# by ``right_id`` (and by name when something upstream expanded it); the kind is
+# kept for the operator and the log line, never assumed to imply a grant on its
+# own. In particular a ``custom`` grant is a grant to one member, not to everyone.
+ACL_KINDS = {"owner", "group", "public", "custom"}
+
 
 @dataclass(frozen=True)
 class Decision:
@@ -166,9 +172,18 @@ class PermissionMirror:
             )
         rights = self.rights_for(entries)
         if require not in rights:
+            reason = f"identity {self.identity.user} does not hold '{require}'"
+            if not self.identity.groups_complete:
+                # The group list came back short, so a deny may be a missing
+                # group rather than a missing grant. Saying so keeps the mirror
+                # from presenting an under-grant as an authoritative answer.
+                reason += (
+                    " (its group list is incomplete: "
+                    "GET /api/v2/members/memberof did not return every page)"
+                )
             return Decision(
                 allowed=False,
-                reason=f"identity {self.identity.user} does not hold '{require}'",
+                reason=reason,
                 matched=tuple(sorted(rights)),
             )
         return Decision(
