@@ -539,7 +539,9 @@ class ContentServerClient:
         ]
         if include_permissions:
             params.append(("fields", "permissions"))
-        response = self.transport.get(node_path(self.endpoints, node_id), params=params)
+        response = self.transport.get(
+            node_path(self.endpoints, node_id), params=params, node_id=node_id
+        )
         return single(response.json())
 
     def list_children(

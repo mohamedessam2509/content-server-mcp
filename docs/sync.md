@@ -170,3 +170,38 @@ roots, mode or principal is a new deployment; point it at a fresh file (or delet
 the old one) and let the first full pass populate it. The refusal happens at open,
 before any request is served, so a misconfigured start fails loudly instead of
 answering with stale foreign data.
+
+
+## What may write a tombstone
+
+A tombstone tells an agent a document was deleted, and the agent has no way to
+check. So the connector only writes one when the node itself answers with a
+deletion it can trust:
+
+* **Content Server's own error object, naming this node.** A JSON body with an
+  `error` object that carries a code or a message *and* identifies the node - by
+  `node_id`/`id`, or by a phrase like "Node 3004 not found". `404` on its own is
+  not evidence: a proxy, a gateway or a WAF answers `{"error": "not found"}` for a
+  path it does not route, and a proxy echoing `/api/v2/nodes/3004` names the node
+  without knowing anything about it.
+* **Anything else stays unverified.** HTML, an empty body, a bare JSON object, or
+  an answer about a different node leaves the mirror row alone and counts the check
+  as `unverified`. A stale row is a small problem; a live document reported as
+  deleted is not.
+* The exact 26.4 body for a deleted node is on
+  [live-instance-checklist.md](live-instance-checklist.md): until an instance
+  confirms it, deletions that do not match the shape above stay unverified rather
+  than guessed at.
+
+Two races are closed in the store rather than trusted to timing:
+
+* **No revival outside the write transaction.** The decision to clear a tombstone
+  and the write that would clear it happen in one `BEGIN IMMEDIATE` transaction,
+  and the `UPDATE` itself refuses a tombstoned row (`WHERE id=? AND (? OR
+  deleted=0)`). A check made before the transaction can be overtaken by another
+  writer; then the unconditional update reports a deleted document as live.
+* **One writer per database.** The in-process lock covers threads; a lock file
+  next to the database (`<CSM_DB_PATH>.sync.lock`) covers processes, so a cron pass
+  and an agent-triggered pass cannot interleave their reads and writes. A second
+  writer waits `CSM_SYNC_WRITER_LOCK_SECONDS` (default 30) and then gets
+  `sync_busy`.

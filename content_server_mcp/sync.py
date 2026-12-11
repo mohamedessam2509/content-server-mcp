@@ -136,25 +136,32 @@ class SyncEngine:
         stats = SyncStats(mode=mode, started_at=started_at)
         deadline = self._monotonic() + deadline_seconds if deadline_seconds else None
         try:
-            try:
-                if (
-                    mode == "full"
-                    or self.settings.sync_strategy == "full"
-                    or not self.store.get_state(STATE_CURSOR)
-                ):
-                    stats.mode = "full"
-                    self._run_full(stats, deadline)
-                else:
-                    self._run_delta(stats, deadline)
-            except ConnectorError as exc:
-                stats.errors.append(f"{exc.code}: {exc.message}")
-                stats.complete = False
-            except Exception as exc:  # pragma: no cover - defensive
-                stats.errors.append(f"{type(exc).__name__}: {exc}")
-                stats.complete = False
-            stats.finished_at = utc_now()
-            self._persist(stats, started_at)
-            return stats
+            # One writer per database, not just one per process: a cron pass and an
+            # agent-triggered pass in two processes would otherwise interleave their
+            # reads and writes, and a tombstone written by one could be overwritten
+            # by a stale read in the other.
+            with self.store.sync_writer_lock(
+                timeout_seconds=self.settings.sync_writer_lock_seconds
+            ):
+                try:
+                    if (
+                        mode == "full"
+                        or self.settings.sync_strategy == "full"
+                        or not self.store.get_state(STATE_CURSOR)
+                    ):
+                        stats.mode = "full"
+                        self._run_full(stats, deadline)
+                    else:
+                        self._run_delta(stats, deadline)
+                except ConnectorError as exc:
+                    stats.errors.append(f"{exc.code}: {exc.message}")
+                    stats.complete = False
+                except Exception as exc:  # pragma: no cover - defensive
+                    stats.errors.append(f"{type(exc).__name__}: {exc}")
+                    stats.complete = False
+                stats.finished_at = utc_now()
+                self._persist(stats, started_at)
+                return stats
         finally:
             self._last_run = stats
             self._lock.release()

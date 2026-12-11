@@ -205,6 +205,7 @@ class Settings:
     full_resync_interval_seconds: int = 86400
     sync_delta_where: str = DEFAULT_DELTA_WHERE
     sync_delta_overlap_seconds: int = 300
+    sync_writer_lock_seconds: int = 30
 
     rendition_cache_dir: str = ""
     rendition_max_bytes: int = 32 * 1024 * 1024
@@ -383,6 +384,11 @@ class Settings:
                 field_name="CSM_SYNC_DELTA_OVERLAP_SECONDS",
                 minimum=0,
             ),
+            sync_writer_lock_seconds=_int(
+                get("SYNC_WRITER_LOCK_SECONDS", "30") or "30",
+                field_name="CSM_SYNC_WRITER_LOCK_SECONDS",
+                minimum=0,
+            ),
             full_resync_interval_seconds=_int(
                 get("FULL_RESYNC_INTERVAL_SECONDS", "86400") or "86400",
                 field_name="CSM_FULL_RESYNC_INTERVAL_SECONDS",
@@ -496,6 +502,7 @@ class Settings:
             "sync_interval_seconds": self.sync_interval_seconds,
             "sync_delta_where": self.sync_delta_where,
             "sync_delta_overlap_seconds": self.sync_delta_overlap_seconds,
+            "sync_writer_lock_seconds": self.sync_writer_lock_seconds,
             "rendition_cache_dir": self.rendition_cache_dir,
             "rendition_max_bytes": self.rendition_max_bytes,
             "rendition_mime_allowlist": list(self.rendition_mime_allowlist),

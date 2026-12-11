@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -28,7 +29,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .errors import MirrorBindingMismatch
+try:  # POSIX file locking; absent on Windows, where the in-process lock still holds
+    import fcntl
+except ImportError:  # pragma: no cover - platform dependent
+    fcntl = None  # type: ignore[assignment]
+
+from .errors import MirrorBindingMismatch, SyncBusy
 from .models import ChangeRecord, Node, PermissionEntry
 
 logger = logging.getLogger(__name__)
@@ -250,16 +256,23 @@ class Store:
         reviving on it would resurrect a row the mirror already knows is gone.
         """
         now = utc_now()
-        existing = self._conn.execute(
-            "SELECT name, parent_id, mime_type, size, modified_at, owner, description, "
-            "container, deleted, acl_json FROM nodes WHERE id=?",
-            (node.id,),
-        ).fetchone()
-        if existing is not None and existing["deleted"] and not revive:
-            return "unchanged"
         acl_json = json.dumps([entry.to_dict() for entry in acl]) if acl is not None else None
-        if existing is None:
-            with self.transaction() as conn:
+        with self.transaction() as conn:
+            # The read that decides "may this row be revived" happens inside the
+            # write transaction, and the UPDATE itself refuses a tombstoned row.
+            # A check made before BEGIN IMMEDIATE can be overtaken: another writer
+            # tombstones the row after the check, then this unconditional UPDATE
+            # clears the tombstone and reports a deleted document as live. Doing
+            # both here means a concurrent tombstone either lands first (and this
+            # write becomes a no-op) or lands after (and wins).
+            existing = conn.execute(
+                "SELECT name, parent_id, mime_type, size, modified_at, owner, description, "
+                "container, deleted, acl_json FROM nodes WHERE id=?",
+                (node.id,),
+            ).fetchone()
+            if existing is not None and existing["deleted"] and not revive:
+                return "unchanged"
+            if existing is None:
                 conn.execute(
                     "INSERT INTO nodes (id, name, type, subtype, parent_id, mime_type, size, "
                     "modified_at, created_at, owner, description, version_count, container, "
@@ -286,28 +299,27 @@ class Store:
                     ),
                 )
                 self._append_change(conn, node.id, "added", now, source)
-            return "added"
+                return "added"
 
-        changed = (
-            existing["name"] != node.name
-            or existing["parent_id"] != node.parent_id
-            or existing["mime_type"] != node.mime_type
-            or existing["size"] != node.size
-            or existing["modified_at"] != node.modified_at
-            or existing["owner"] != node.owner
-            or existing["description"] != node.description
-            or bool(existing["container"]) != bool(node.container)
-            or bool(existing["deleted"])
-            or (acl_json is not None and existing["acl_json"] != acl_json)
-        )
-        with self.transaction() as conn:
-            conn.execute(
+            changed = (
+                existing["name"] != node.name
+                or existing["parent_id"] != node.parent_id
+                or existing["mime_type"] != node.mime_type
+                or existing["size"] != node.size
+                or existing["modified_at"] != node.modified_at
+                or existing["owner"] != node.owner
+                or existing["description"] != node.description
+                or bool(existing["container"]) != bool(node.container)
+                or bool(existing["deleted"])
+                or (acl_json is not None and existing["acl_json"] != acl_json)
+            )
+            cursor = conn.execute(
                 "UPDATE nodes SET name=?, type=?, subtype=?, parent_id=?, mime_type=?, size=?, "
                 "modified_at=?, created_at=?, owner=?, description=?, version_count=?, "
                 "container=?, deleted=0, deleted_at=NULL, "
                 "acl_json=coalesce(?, acl_json), "
                 "acl_synced_at=CASE WHEN ? IS NOT NULL THEN ? ELSE acl_synced_at END, "
-                "synced_at=?, source=? WHERE id=?",
+                "synced_at=?, source=? WHERE id=? AND (? OR deleted=0)",
                 (
                     node.name,
                     node.type,
@@ -327,25 +339,71 @@ class Store:
                     now,
                     source,
                     node.id,
+                    1 if revive else 0,
                 ),
             )
+            if cursor.rowcount == 0:
+                # A concurrent writer tombstoned this row after the read above; the
+                # tombstone wins and this write does nothing.
+                return "unchanged"
             if changed:
                 self._append_change(conn, node.id, "updated", now, source)
-        return "updated" if changed else "unchanged"
+            return "updated" if changed else "unchanged"
 
     def mark_deleted(self, node_id: int, *, source: str) -> bool:
         """Tombstone a node. Returns True when this call changed the row."""
-        row = self._conn.execute("SELECT deleted FROM nodes WHERE id=?", (node_id,)).fetchone()
-        if row is None or row["deleted"]:
-            return False
         now = utc_now()
         with self.transaction() as conn:
+            row = conn.execute("SELECT deleted FROM nodes WHERE id=?", (node_id,)).fetchone()
+            if row is None or row["deleted"]:
+                return False
             conn.execute(
                 "UPDATE nodes SET deleted=1, deleted_at=?, synced_at=?, source=? WHERE id=?",
                 (now, now, source, node_id),
             )
             self._append_change(conn, node_id, "deleted", now, source)
         return True
+
+    @contextmanager
+    def sync_writer_lock(self, *, timeout_seconds: float = 30.0) -> Iterator[None]:
+        """Serialize sync writers for this database, across processes.
+
+        The in-process lock stops two passes in one process. It does nothing about a
+        cron pass and an agent-triggered pass in two processes sharing one file:
+        SQLite serializes individual statements, not a pass, so the second writer's
+        reads can interleave with the first's writes and a tombstone can be
+        overwritten by a stale read. A lock file next to the database closes that
+        gap; the in-process lock stays because it is cheaper and covers threads.
+
+        ``:memory:`` needs none (one process owns it) and platforms without
+        ``fcntl`` fall back to the in-process lock, which is stated in the README
+        rather than pretended away.
+        """
+        if fcntl is None or self.path == ":memory:":  # pragma: no cover - platform
+            yield
+            return
+        lock_path = Path(f"{self.path}.sync.lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = lock_path.open("a+")
+        deadline = time.monotonic() + timeout_seconds
+        try:
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise SyncBusy(
+                            f"another process is syncing {self.path} (waited "
+                            f"{timeout_seconds}s for its lock)"
+                        ) from None
+                    time.sleep(0.05)
+            yield
+        finally:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                handle.close()
 
     def get_node(self, node_id: int, *, include_deleted: bool = False) -> NodeRow | None:
         query = "SELECT * FROM nodes WHERE id=?"

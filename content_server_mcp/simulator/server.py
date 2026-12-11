@@ -763,7 +763,7 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
                 node_id = int(match.group(1))
                 node = repository.nodes.get(node_id)
                 if node is None:
-                    self._error(404, "node not found")
+                    self._error(404, f"Node {node_id} not found")
                     return True
                 if not repository.can(user, node_id):
                     self._error(403, "access denied")
@@ -782,7 +782,7 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
             if match:
                 node_id = int(match.group(1))
                 if node_id not in repository.nodes:
-                    self._error(404, "node not found")
+                    self._error(404, f"Node {node_id} not found")
                     return True
                 if not repository.can(user, node_id):
                     self._error(403, "access denied")
@@ -818,7 +818,7 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
                 node_id = int(match.group(1))
                 node = repository.nodes.get(node_id)
                 if node is None:
-                    self._error(404, "node not found")
+                    self._error(404, f"Node {node_id} not found")
                     return True
                 if not repository.can(user, node_id):
                     self._error(403, "access denied")
@@ -847,7 +847,7 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
                 node_id, version_number = int(match.group(1)), int(match.group(2))
                 node = repository.nodes.get(node_id)
                 if node is None:
-                    self._error(404, "node not found")
+                    self._error(404, f"Node {node_id} not found")
                     return True
                 if not repository.can(user, node_id, SEE_CONTENTS):
                     self._error(403, "access denied")
@@ -895,7 +895,7 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
                 node_id, version_number = int(match.group(1)), int(match.group(2))
                 node = repository.nodes.get(node_id)
                 if node is None:
-                    self._error(404, "node not found")
+                    self._error(404, f"Node {node_id} not found")
                     return True
                 if not repository.can(user, node_id, SEE_CONTENTS):
                     self._error(403, "access denied")
@@ -928,7 +928,7 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
                     self._error(404, "audit is not enabled on this server")
                     return True
                 if node_id not in repository.nodes:
-                    self._error(404, "node not found")
+                    self._error(404, f"Node {node_id} not found")
                     return True
                 if not repository.can(user, node_id):
                     self._error(403, "access denied")
@@ -976,7 +976,7 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
                 node_id = int(match.group(1))
                 node = repository.nodes.get(node_id)
                 if node is None:
-                    self._error(404, "node not found")
+                    self._error(404, f"Node {node_id} not found")
                     return True
                 if not repository.can(user, node_id):
                     self._error(403, "access denied")

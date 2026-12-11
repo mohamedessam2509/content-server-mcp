@@ -179,6 +179,7 @@ documents all of them. The ones that change behaviour:
 | `CSM_SYNC_LAG_WARN_SECONDS` / `..._FAIL_SECONDS` | `1800` / `21600` | when health turns `degraded` / `down` |
 | `CSM_SYNC_DELTA_WHERE` | `{OTModifyDate:(QLRANGE "{from_date} ~ {to_date}")}` | the delta window clause; override it once a live instance says what it accepts |
 | `CSM_SYNC_DELTA_OVERLAP_SECONDS` | `300` | overlap before the cursor so a pass never starts where the last one ended |
+| `CSM_SYNC_WRITER_LOCK_SECONDS` | `30` | how long a second sync writer waits for the database lock before `sync_busy` |
 | `CSM_RENDITION_MAX_BYTES` | 32 MiB | hard cap on a rendition download |
 | `CSM_RENDITION_MIME_ALLOWLIST` | pdf, png, jpeg, text | rendition types the connector will hand to an agent |
 
@@ -488,8 +489,12 @@ them.
    `Source` boundary and the mapping problems are written up in
    [docs/documentum.md](docs/documentum.md); shipping a half-working second
    backend would be worse than shipping one that works.
-8. **Sync is single-writer.** One pass at a time per process; a second pass gets
-   `sync_busy` rather than corrupting the cursor.
+8. **Sync is single-writer per database.** One pass at a time, enforced in the
+   process and across processes by a lock file beside the mirror
+   (`CSM_SYNC_WRITER_LOCK_SECONDS`, default 30). A second pass gets `sync_busy`
+   rather than interleaving its reads and writes with the first. On a platform
+   without `fcntl` the cross-process lock is not available and only the
+   in-process one applies.
 9. **One process identity by default; per-caller identity is an opt-in.** Out of
    the box the server authenticates to Content Server with one credential and, in
    mirror mode, evaluates the ACLs of one named identity: every session it accepts

@@ -9,6 +9,7 @@ place where "the connector refused" is kept distinct from "the server said no":
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -302,22 +303,59 @@ class ReadOnlyViolation(ConnectorError):
         )
 
 
-def _authoritative_404(body: str) -> bool:
-    """Whether a 404 body is Content Server's own answer rather than a proxy's.
+def _authoritative_404(body: str, node_id: int | None = None) -> bool:
+    """Whether a 404 is Content Server's own, node-specific "this node is gone".
 
-    Content Server returns a JSON error object; a proxy, a gateway or a WAF
-    returns HTML, an empty body, or something that is not JSON at all. The
-    distinction is what keeps "the node is deleted" apart from "this path is not
-    routed here right now", and only the first of those may write a tombstone.
+    A tombstone is a claim that a document was deleted, and an agent has no way to
+    check it. So the bar is not "the body is JSON" - a proxy, a gateway or a WAF
+    in front of the server happily answers ``{"error": "not found"}`` for a path it
+    does not route - but that the answer is Content Server's error object *and*
+    that it names this node:
+
+    * a JSON object with an ``error`` object carrying a code or a message;
+    * that object naming the node id (as ``node_id``/``id``, or in its message or
+      detail text), so it is an answer about this node rather than about the
+      deployment or the path.
+
+    Everything else stays unverified, which leaves the mirror row alone and counts
+    the check as unverified. An ambiguous 404 must never be able to delete a
+    document that still exists; a deletion the connector cannot confirm is a stale
+    row, which is a far smaller problem than a live document reported as gone.
     """
     text = (body or "").strip()
-    if not text:
+    if not text or node_id is None:
         return False
     try:
         payload = json.loads(text)
     except (ValueError, UnicodeDecodeError):
         return False
-    return isinstance(payload, dict) and bool(payload)
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error")
+    block = error if isinstance(error, dict) else None
+    if block is None:
+        return False
+    if block.get("code") is None and not block.get("message"):
+        return False
+    for key in ("node_id", "id", "object_id"):
+        if key in block and _as_int_ish(block[key]) == node_id:
+            return True
+    # "node 3004", "Node id: 3004", "object #3004" - a phrase that says the number
+    # is this node. A bare number, or the id inside a path ("/nodes/3004"), is not
+    # enough: a proxy echoing the request path names the node without knowing
+    # anything about it.
+    wanted = re.compile(rf"(?i)\b(?:node|object|item)\s*(?:id)?\s*[:#=]?\s*{node_id}(?![\d])")
+    return any(isinstance(value, str) and wanted.search(value) for value in block.values())
+
+
+def _as_int_ish(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value.strip())
+    return None
 
 
 def error_for_status(
@@ -337,7 +375,7 @@ def error_for_status(
     if status == 404:
         return NotFound(
             node_id if node_id is not None else (resource or "unknown"),
-            authoritative=_authoritative_404(body),
+            authoritative=_authoritative_404(body, node_id),
         )
     if status == 403:
         return UpstreamForbidden(f"Content Server returned 403: {trimmed}", node_id=node_id)

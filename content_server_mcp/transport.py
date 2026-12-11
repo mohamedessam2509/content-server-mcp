@@ -249,8 +249,17 @@ class Transport:
         *,
         params: list[tuple[str, str]] | None = None,
         authenticated: bool = True,
+        node_id: int | None = None,
     ) -> Response:
-        return self.request("GET", path, params=params, authenticated=authenticated)
+        """GET a path. ``node_id`` names the node the path is about, when it is.
+
+        It is used only to classify a 404: a tombstone may only be written from a
+        deletion answer that names this node, and the transport is the only place
+        that sees the error body.
+        """
+        return self.request(
+            "GET", path, params=params, authenticated=authenticated, node_id=node_id
+        )
 
     def post_form(
         self,
@@ -304,6 +313,7 @@ class Transport:
         content_type: str | None = None,
         max_bytes: int | None = None,
         stream_to: str | None = None,
+        node_id: int | None = None,
     ) -> Response:
         url = self._url(path, params)
         attempts = self.settings.max_retries + 1
@@ -350,10 +360,14 @@ class Transport:
                         continue
                     raise last_error from exc
                 if exc.code >= 500 and attempt + 1 < attempts:
-                    last_error = error_for_status(exc.code, error_body, resource=path)
+                    last_error = error_for_status(
+                        exc.code, error_body, resource=path, node_id=node_id
+                    )
                     self._backoff(attempt, self._retry_after(exc.headers.get("Retry-After")))
                     continue
-                raise error_for_status(exc.code, error_body, resource=path) from exc
+                raise error_for_status(
+                    exc.code, error_body, resource=path, node_id=node_id
+                ) from exc
             except TimeoutError as exc:
                 elapsed = (time.monotonic() - started) * 1000
                 self.metrics.record(0, elapsed)
