@@ -272,12 +272,12 @@ def build_server(service: ConnectorService) -> MCPServer:
     @server.tool(
         name="cs_changes",
         description=(
-            "Mirror change log since a sequence number: added, updated and deleted nodes. "
+            "Mirror change log since a sequence number: added, updated and removed nodes. "
             "Poll with `last_seq` from the previous answer: it is the last sequence this "
             "page scanned, not the newest sequence in the log. `has_more` says whether "
-            "more remain, and `global_last_seq` reports the newest sequence separately. "
-            "In mirror mode rows the acting identity may not see are left out and counted "
-            "as filtered_out."
+            "more remain. Rows the acting identity may not see are simply absent, and a "
+            "removal notice does not say whether the node was deleted or left the "
+            "configured roots."
         ),
     )
     def cs_changes(since_seq: int = 0, limit: int = 100) -> dict[str, Any]:

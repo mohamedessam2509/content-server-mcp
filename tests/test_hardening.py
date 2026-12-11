@@ -61,7 +61,9 @@ def test_change_feed_hides_nodes_the_identity_may_not_see(
     alice = mirrored_service("alice", groups="Legal")
     alice.sync.run(mode="full")
     feed = alice.changes(since_seq=0, limit=1000)
-    assert feed["filtered_out"] >= 1
+    # No count of what was hidden: a number of hidden rows is itself a fact about
+    # documents the caller may not see.
+    assert "filtered_out" not in feed
     shown = {change["node_id"] for change in feed["changes"]}
     assert 3007 not in shown
     assert HR not in shown
@@ -78,7 +80,9 @@ def test_change_feed_reports_the_last_sequence_it_scanned(service: Any) -> None:
     scanned = [change["seq"] for change in page["changes"]]
     assert page["last_seq"] == scanned[-1]
     assert page["has_more"] is True
-    assert page["global_last_seq"] == global_last
+    # The raw global sequence is not reported: it is a window into activity the
+    # caller was filtered out of.
+    assert "global_last_seq" not in page
     # Polling with last_seq continues where this page stopped: no gap.
     following = service.changes(since_seq=page["last_seq"], limit=1000)
     assert following["changes"]
@@ -294,6 +298,30 @@ def test_a_same_origin_redirect_is_allowed() -> None:
     origin = origin_of("https://cs.example.com/otcs/cs.exe")
     check_redirect(origin, "https://cs.example.com/otcs/cs.exe/api/v2/nodes/1")
     check_redirect(origin, "https://CS.Example.com:443/api/v2/nodes/1")
+
+
+def test_a_removal_notice_is_neutral_and_advances_the_cursor(
+    mirrored_service: Callable[..., Any],
+) -> None:
+    """Deleted and moved-out look the same, and an all-filtered page still advances."""
+    alice = mirrored_service("alice", groups="Legal")
+    alice.sync.run(mode="full")
+    # One node deleted, one removed because it left the roots: the feed must not
+    # let a caller tell those apart.
+    alice.store.mark_deleted(3003, source="verify")
+    alice.store.mark_deleted(3004, source="out-of-scope")
+    feed = alice.changes(since_seq=0, limit=1000)
+    removals = [change for change in feed["changes"] if change["kind"] == "removed"]
+    assert len(removals) == 2
+    for change in removals:
+        assert set(change) == {"seq", "node_id", "kind", "at"}
+
+    # A page whose rows are all filtered out still moves the cursor past them, so
+    # a caller cannot stall on the same page for ever.
+    last = feed["last_seq"]
+    empty = alice.changes(since_seq=last, limit=1000)
+    assert empty["count"] == 0
+    assert empty["last_seq"] == last
 
 
 # --- sync, scoping and deletion --------------------------------------------

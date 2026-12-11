@@ -450,33 +450,36 @@ class ConnectorService:
     def changes(self, *, since_seq: int = 0, limit: int = 100) -> dict[str, Any]:
         """The mirror's change log, scoped to what the acting identity may see.
 
-        Two things this feed must not do, both of which it used to:
+        Three things this feed must not do:
 
         * **Disclose the whole repository.** The log covers every node the mirror
-          holds. A caller that may not see a node must not learn that it was
-          added, updated or deleted, so each record is checked against the same
-          gate the rest of the tools use. For a deletion the check uses the ACL
-          the node carried while it was live: a removal notice is only for a node
-          the caller could have been shown in the first place.
-        * **Return the global high-water mark as the cursor.** ``last_seq`` used to
-          be ``max(seq)``, which is a different number from "the last sequence this
-          page actually read". A caller polling with it skips everything between
-          the end of the page and the newest write. It now reports the last
-          sequence scanned here, ``has_more`` for whether more remain, and keeps
-          the global mark in its own field.
+          holds. A caller that may not see a node must not learn that it was added,
+          updated or removed, so each record is checked against the same gate the
+          rest of the tools use.
+        * **Count what it hid.** ``filtered_out`` told a caller exactly how much
+          activity it was not allowed to see; a count of hidden rows is a fact about
+          other people's documents. Hidden rows are simply absent.
+        * **Leak the global sequence.** ``global_last_seq`` and any gap arithmetic
+          over raw sequence numbers reveal activity that was filtered out. The
+          cursor is the last sequence this page actually scanned, ``has_more`` says
+          whether more remain, and nothing else about the log's position is
+          reported.
+
+        Removal notices are neutral on purpose. "The node was deleted" and "the node
+        left the configured roots" are different facts, and the second one says the
+        document still exists somewhere the caller cannot see; the feed reports both
+        as ``removed``, without the mirror's ``source``, so it cannot be used to
+        probe for documents outside the caller's view.
         """
         records = self.store.changes_since(since_seq, limit=limit)
         visible = [record for record in records if self._change_visible(record)]
         last_scanned = records[-1].seq if records else since_seq
-        global_last = self.store.last_seq()
         return {
             "ok": True,
-            "changes": [record.to_dict() for record in visible],
+            "changes": [_neutral_change(record) for record in visible],
             "count": len(visible),
-            "filtered_out": len(records) - len(visible),
             "last_seq": last_scanned,
-            "has_more": last_scanned < global_last,
-            "global_last_seq": global_last,
+            "has_more": last_scanned < self.store.last_seq(),
         }
 
     def _change_visible(self, record: ChangeRecord) -> bool:
@@ -541,6 +544,12 @@ class ConnectorService:
             return 0
         latest: NodeVersion = versions[-1]
         return latest.version_number
+
+
+def _neutral_change(record: ChangeRecord) -> dict[str, Any]:
+    """One change-log row as a caller may see it: no source, no removed-reason."""
+    kind = "removed" if record.kind == "deleted" else record.kind
+    return {"seq": record.seq, "node_id": record.node_id, "kind": kind, "at": record.at}
 
 
 def _mirror_binding(settings: Settings) -> dict[str, Any]:

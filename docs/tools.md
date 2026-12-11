@@ -149,16 +149,24 @@ advisory.
 ## `cs_changes`
 
 `since_seq`, `limit` → `changes[]` (`seq`, `node_id`, `kind` = `added` |
-`updated` | `deleted`, `at`, `source`), `count`, `filtered_out`, `last_seq`,
-`has_more`, `global_last_seq`.
+`updated` | `removed`, `at`), `count`, `last_seq`, `has_more`.
 
 Poll with the `last_seq` from the previous answer: it is the last sequence this
 page actually scanned, not the newest sequence in the log, so the next poll
-starts where this one stopped. `has_more` says whether more remain and
-`global_last_seq` reports the newest sequence separately. In mirror mode records
-for nodes the acting identity may not see are left out and counted in
-`filtered_out`; a removal notice is only emitted for a node the identity could
-have been shown.
+starts where this one stopped, even when every row on the page was filtered out.
+`has_more` says whether more remain.
+
+What the feed deliberately does not report:
+
+* **A count of hidden rows.** `filtered_out` used to say exactly how much activity
+  the caller was not allowed to see, which is a fact about other people's
+  documents. Rows the acting identity may not see are simply absent.
+* **The global sequence.** `global_last_seq` (and gap arithmetic over raw
+  sequence numbers) reveals activity that was filtered out.
+* **Why a node was removed.** `kind` is `removed` whether the node was deleted or
+  left the configured sync roots; the mirror's own `source` is not exposed, so the
+  feed cannot be used to probe for documents that exist outside the caller's
+  view.
 
 ## `cs_sync_status`
 
