@@ -129,3 +129,55 @@ def test_report_carries_no_secrets(service: Any, settings: Any) -> None:
 def test_health_service_is_constructible_standalone(service: Any) -> None:
     health = HealthService(service.settings, service.client, service.store, service.sync)
     assert health.check()["status"] in {"ok", "degraded", "down"}
+
+
+def test_ok_is_false_when_the_connector_is_degraded(service: Any) -> None:
+    """``ok`` used to mean "not down", so a degraded connector answered ok: true."""
+    before = service.health_check()
+    assert before["health"]["status"] == "degraded"  # nothing synced yet
+    assert before["ok"] is False
+    service.sync.run(mode="full")
+    after = service.health_check()
+    assert after["health"]["status"] == "ok"
+    assert after["ok"] is True
+
+
+def test_readiness_is_its_own_verdict(service: Any) -> None:
+    """Readiness answers "can this be trusted now", not "is the process up"."""
+    service.health.readiness.__self__._readiness = None
+    verdict = service.readiness()
+    assert verdict["ready"] is False
+    assert verdict["status"] == "degraded"
+    assert "sync_lag" in verdict["reason"] or "mirror" in verdict["reason"]
+
+    service.sync.run(mode="full")
+    service.health._readiness = None
+    ready = service.readiness()
+    assert ready["ready"] is True
+    assert ready["status"] == "ok"
+    assert ready["reason"] == "every check passed"
+
+
+def test_readiness_is_cached_briefly(service: Any, monkeypatch: Any) -> None:
+    """An orchestrator polls every few seconds; each check is an upstream call."""
+    service.health._readiness = None
+    service.readiness()
+    calls: list[int] = []
+    original = service.health.check
+
+    def counted(*, deep: bool = False) -> Any:
+        calls.append(1)
+        return original(deep=deep)
+
+    monkeypatch.setattr(service.health, "check", counted)
+    service.readiness()
+    assert calls == []
+
+
+def test_liveness_and_readiness_are_different_routes(service: Any) -> None:
+    from content_server_mcp.server import build_server
+
+    server = build_server(service)
+    paths = {route.path for route in server.streamable_http_app().routes}
+    assert "/health" in paths
+    assert "/ready" in paths

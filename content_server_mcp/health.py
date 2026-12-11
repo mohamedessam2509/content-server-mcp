@@ -23,6 +23,7 @@ negative answer from this connector"; ``degraded`` means "answers may be stale".
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -44,6 +45,11 @@ DOWN = "down"
 UNKNOWN = "unknown"
 
 EXIT_CODES = {OK: 0, DEGRADED: 1, DOWN: 2, UNKNOWN: 2}
+
+# How long a readiness verdict is reused. A readiness probe is usually polled every
+# few seconds by an orchestrator, and each check costs an upstream round trip, so
+# the answer is cached for a moment rather than recomputed per probe.
+READINESS_CACHE_SECONDS = 5.0
 
 
 @dataclass
@@ -80,6 +86,7 @@ class HealthService:
         self.sync = sync
         self.mirror = mirror
         self.metrics = metrics or client.transport.metrics
+        self._readiness: tuple[float, dict[str, Any]] | None = None
 
     def check(self, *, deep: bool = False) -> dict[str, Any]:
         checks: list[Check] = []
@@ -164,6 +171,36 @@ class HealthService:
             "transport": self.metrics.snapshot(),
         }
         return report
+
+    def readiness(self) -> dict[str, Any]:
+        """Whether this connector can serve trustworthy answers right now.
+
+        Liveness and readiness are different questions and a probe that conflates
+        them is worse than no probe: a process that answers HTTP is alive whether or
+        not its mirror is current, and reporting "healthy" for a connector whose
+        answers are stale is how an agent ends up telling someone the repository has
+        nothing on a topic. So readiness is its own verdict, computed from the same
+        checks as :meth:`check` and true only when the overall status is ``ok``.
+
+        It is cached briefly: an orchestrator polls it every few seconds and every
+        computation is an upstream round trip.
+        """
+        now = time.monotonic()
+        if self._readiness is not None and now - self._readiness[0] < READINESS_CACHE_SECONDS:
+            return self._readiness[1]
+        report = self.check(deep=False)
+        failing = [check for check in report["checks"] if check["status"] != OK]
+        verdict: dict[str, Any] = {
+            "ready": report["status"] == OK,
+            "status": report["status"],
+            "checked_at": report["checked_at"],
+            "reason": (
+                "; ".join(f"{check['name']}: {check['detail']}" for check in failing)
+                or "every check passed"
+            ),
+        }
+        self._readiness = (now, verdict)
+        return verdict
 
     # ---- individual checks --------------------------------------------
 

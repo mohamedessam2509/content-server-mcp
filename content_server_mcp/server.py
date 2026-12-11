@@ -96,7 +96,19 @@ def build_server(service: ConnectorService) -> MCPServer:
 
     @server.custom_route("/health", methods=["GET"])  # type: ignore[untyped-decorator]
     async def http_health(_request: Request) -> JSONResponse:
-        return JSONResponse({"status": "ok"})
+        """Liveness only: the process is up and serving.
+
+        It deliberately says nothing about the mirror, the upstream or the sync
+        state, because a liveness probe that fails for those reasons would restart a
+        connector that is working. Readiness is ``/ready``.
+        """
+        return JSONResponse({"status": "ok", "live": True})
+
+    @server.custom_route("/ready", methods=["GET"])  # type: ignore[untyped-decorator]
+    async def http_ready(_request: Request) -> JSONResponse:
+        """Readiness: 200 only when every health check passed, 503 otherwise."""
+        verdict = service.readiness()
+        return JSONResponse(verdict, status_code=200 if verdict["ready"] else 503)
 
     # ---- search -------------------------------------------------------
 

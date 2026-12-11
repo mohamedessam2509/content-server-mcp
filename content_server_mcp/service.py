@@ -519,8 +519,19 @@ class ConnectorService:
         }
 
     def health_check(self, *, deep: bool = False) -> dict[str, Any]:
+        """The health report, with ``ok`` meaning what it says.
+
+        ``ok`` used to be "not down", so a degraded connector - stale mirror, failed
+        sync pass, throttled upstream - answered ``ok: true`` and an agent that
+        branched on it would treat a stale answer as a current one. It is now true
+        only when every check passed.
+        """
         report = self.health.check(deep=deep)
-        return {"ok": report["status"] != "down", "health": report}
+        return {"ok": report["status"] == "ok", "health": report}
+
+    def readiness(self) -> dict[str, Any]:
+        """Readiness, which is not liveness: can this connector be trusted now?"""
+        return self.health.readiness()
 
     def sync_status(self) -> dict[str, Any]:
         return {"ok": True, "sync": self.sync.status()}
