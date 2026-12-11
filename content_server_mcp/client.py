@@ -219,10 +219,23 @@ def block_items_report(payload: Any, key: str) -> tuple[list[dict[str, Any]], in
     a caller that just wants rows. The count of what it dropped is what a
     completeness check needs: an entry discarded here never reaches the parser, so a
     listing with malformed entries looks whole and a partial history was returned as
-    the history. A key that is present but holds neither a record nor a list of them
-    counts as one unreadable entry, and the fallback to the top-level block only
-    happens when nothing was found *and* nothing was unreadable - a malformed block
-    is evidence about this answer, not a reason to look elsewhere and forget it.
+    the history.
+
+    Every layer is counted, not just the records inside the block:
+
+    * an entry of the block that is not a record counts as one;
+    * a key that is present but holds neither a record nor a list of them counts as
+      one;
+    * an outer ``results[]`` element that is not an object, whose ``data`` is not an
+      object, or that carries no block at all counts as one. Those became ``None``
+      and were counted as zero unreadable records, so a response whose outer record
+      was malformed - or which answered a versions request with no versions block -
+      came back as a complete history of whatever happened to be readable;
+    * a body that is not an object counts as one, not as an empty block.
+
+    The fallback to the top-level block only happens when no outer record mentioned
+    the key *and* nothing was unreadable - a malformed block is evidence about this
+    answer, not a reason to look elsewhere and forget it.
     """
     found: list[dict[str, Any]] = []
     unreadable = 0
@@ -238,21 +251,43 @@ def block_items_report(payload: Any, key: str) -> tuple[list[dict[str, Any]], in
         return [], 1
 
     if not isinstance(payload, dict):
-        return found, unreadable
+        return found, 1
+
+    blocks: list[dict[str, Any]] = []
     results = payload.get("results")
     if isinstance(results, dict):
         data = results.get("data")
         if isinstance(data, dict):
-            records, dropped = take(data.get(key))
-            found.extend(records)
-            unreadable += dropped
-    if isinstance(results, list):
+            blocks.append(data)
+        elif data is not None:
+            unreadable += 1
+    elif isinstance(results, list):
         for item in results:
-            data = _data_of(item)
-            records, dropped = take(data.get(key))
-            found.extend(records)
-            unreadable += dropped
-    if not found and not unreadable:
+            if not isinstance(item, dict):
+                # A record that is not even an object: nothing here can read it.
+                unreadable += 1
+                continue
+            data = item.get("data")
+            if isinstance(data, dict):
+                blocks.append(data)
+            elif data is None:
+                # The element carries the block itself.
+                blocks.append(item)
+            else:
+                unreadable += 1
+
+    seen_block = False
+    for block in blocks:
+        if key not in block:
+            # An outer record with no block in it is a record this reader could not
+            # read, not a record that is not there.
+            unreadable += 1
+            continue
+        seen_block = True
+        records, dropped = take(block.get(key))
+        found.extend(records)
+        unreadable += dropped
+    if not seen_block and not unreadable:
         records, dropped = take(payload.get(key))
         found.extend(records)
         unreadable += dropped
