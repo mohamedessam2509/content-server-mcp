@@ -41,7 +41,8 @@ Rules this module enforces, in order:
    cost of the extra read is one upstream call per content request, not per row.
 6. An entry is matched by ``right_id`` when it carries one. A name beside a foreign
    id is decoration, not a grant: letting a name override the id would let one entry
-   grant a member it does not name.
+   grant a member it does not name. Public access is decided by the entry's ``kind``,
+   never by a member's name: a group called "public" or "everyone" is a name.
 """
 
 from __future__ import annotations
@@ -63,13 +64,15 @@ EDIT_ATTRIBUTES = "edit_attributes"
 EDIT_PERMISSIONS = "edit_permissions"
 
 # Content Server grants "public" access to anonymous users; a mirror must treat
-# it as a real entry rather than ignoring it, or public folders disappear.
+# it as a real entry rather than ignoring it, or public folders disappear. These are
+# *kinds*, which is the only thing that says "this entry is the public grant".
 PUBLIC_KINDS = {"public", "everyone", "anonymous", "public_access"}
 
-# The four values the 26.4 permission-entry schema enumerates. An entry is matched
-# by ``right_id`` (and by name when something upstream expanded it); the kind is
-# kept for the operator and the log line, never assumed to imply a grant on its
-# own. In particular a ``custom`` grant is a grant to one member, not to everyone.
+# The four values the 26.4 permission-entry schema enumerates. An entry is matched by
+# ``right_id`` (and by name when something upstream expanded it). The kind decides one
+# thing on its own - whether the entry is the public grant - and nothing else: in
+# particular a ``custom`` grant is a grant to one member, not to everyone, whatever
+# that member happens to be called.
 ACL_KINDS = {"owner", "group", "public", "custom"}
 
 
@@ -369,14 +372,17 @@ def _entry_applies(entry: PermissionEntry, subjects: set[str], subject_ids: froz
     other member and must not be read as a grant for this identity. A name is only
     consulted for an entry that carries no id at all, which is what an expanded or
     operator-supplied ACL looks like.
+
+    Public access is decided by the entry's kind, never by a member's name. A person or
+    a group can be called "public" or "everyone"; that is a name, and reading it as the
+    public grant handed every reader a node whose only grant was to that one member.
     """
     kind = entry.kind.lower()
     if kind in PUBLIC_KINDS:
         return True
     if entry.right_id is not None:
         return entry.right_id in subject_ids
-    name = entry.name.lower()
-    return name in PUBLIC_KINDS or name in subjects
+    return entry.name.lower() in subjects
 
 
 def acl_age_seconds(synced_at: str | None, *, now: datetime | None = None) -> float | None:

@@ -335,3 +335,42 @@ def test_readiness_does_not_repeat_the_operators_failure_detail(
     # The caller still learns which checks failed and how far behind the mirror is.
     assert "upstream" in verdict["reason"]
     assert "9000" in verdict["reason"]
+
+
+# --- P10: a member called "public" is a member ---------------------------------
+
+
+def test_a_member_named_public_is_not_the_public_grant() -> None:
+    """An ID-less entry called "everyone" granted universal access to the node."""
+    from content_server_mcp.config import Identity, Settings
+    from content_server_mcp.models import PermissionEntry
+    from content_server_mcp.permissions import PermissionMirror
+
+    settings = Settings(
+        base_url="http://example.invalid/otcs/cs.exe",
+        permission_mode="mirror",
+        identity=Identity(user="carol", user_id=31, groups=(), group_ids=()),
+    )
+    mirror = PermissionMirror(settings, settings.identity)
+
+    for name in ("public", "everyone", "Public Access"):
+        entry = PermissionEntry(name=name, kind="custom", rights=("see",))
+        assert mirror.rights_for([entry]) == frozenset(), name
+        assert mirror.entries_for([entry]) == (), name
+        decision = mirror.decide([entry], require="see", acl_age_seconds=0.0)
+        assert decision.allowed is False, name
+        assert decision.known is True, "a fresh ACL answered this: it is a denial"
+
+    # The kind is what says "public", so a real public entry still grants.
+    public = PermissionEntry(name="public", kind="public", rights=("see",))
+    assert mirror.rights_for([public]) == frozenset({"see"})
+
+    # A group that really is called "everyone" still matches a member of that group.
+    in_group = PermissionEntry(name="everyone", kind="group", rights=("see",))
+    member_settings = Settings(
+        base_url="http://example.invalid/otcs/cs.exe",
+        permission_mode="mirror",
+        identity=Identity(user="dave", user_id=41, groups=("everyone",), group_ids=()),
+    )
+    member_mirror = PermissionMirror(member_settings, member_settings.identity)
+    assert member_mirror.rights_for([in_group]) == frozenset({"see"})
