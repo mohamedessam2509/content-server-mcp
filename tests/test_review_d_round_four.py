@@ -398,3 +398,48 @@ def test_a_search_that_stops_at_its_scan_budget_does_not_say_it_is_done(
     wide = bob.local_search("", limit=100)
     assert wide["count"] > page["count"]
 
+
+# --- F08: a version listing that contradicts itself is not complete ------------
+
+
+def test_a_version_listing_that_contradicts_itself_is_incomplete() -> None:
+    """An empty page under a longer page count, and an unreadable record, both said complete."""
+    from content_server_mcp.client import ContentServerClient
+    from content_server_mcp.config import Settings
+    from content_server_mcp.transport import Transport
+
+    class FakeResponse:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    settings = Settings(base_url="http://example.invalid/otcs/cs.exe")
+    transport = Transport(settings)
+    client = ContentServerClient(settings, transport)
+
+    paging = [{"paging": [{"page_total": 3}]}]
+    replies: list[dict[str, Any]] = [
+        {"results": [{"data": {"versions": {"version_number": 1}}}], "collection": paging},
+        {"results": [], "collection": paging},
+    ]
+    transport.get = lambda *args, **kwargs: FakeResponse(replies.pop(0))  # type: ignore[method-assign]
+    history = client.list_versions(3001)
+    assert history.complete is False
+    assert history.latest is None
+    assert history.reason and "empty" in history.reason
+
+    replies = [
+        {
+            "results": [
+                {"data": {"versions": {"version_number": 1}}},
+                {"data": {"versions": {"file_name": "no version number"}}},
+            ]
+        }
+    ]
+    transport.get = lambda *args, **kwargs: FakeResponse(replies.pop(0))  # type: ignore[method-assign]
+    history = client.list_versions(3001)
+    assert [version.version_number for version in history.versions] == [1]
+    assert history.complete is False
+    assert history.reason and "version number" in history.reason

@@ -672,6 +672,7 @@ class ContentServerClient:
         reason: str | None = None
         page = 1
         page_size = 100
+        unnumbered = 0
         while True:
             response = self.transport.get(
                 versions_path(self.endpoints, node_id),
@@ -683,6 +684,10 @@ class ContentServerClient:
             for props in items:
                 number = _as_int(_first(props, ("version_number", "version", "number")))
                 if number is None:
+                    # A record this parser cannot read is not a record that is not there:
+                    # dropping it and still claiming the whole history is how a partial
+                    # listing came back complete.
+                    unnumbered += 1
                     continue
                 versions.append(
                     NodeVersion(
@@ -700,6 +705,15 @@ class ContentServerClient:
             info = paging_info(payload)
             page_total = info.get("page_total")
             if not items:
+                if page_total is not None and page < int(page_total):
+                    # An empty page that says more pages follow contradicts itself: the
+                    # walk stopped at the end of nothing, so it did not see the history.
+                    complete = False
+                    reason = (
+                        f"page {page} of {page_total} came back empty, so the listing "
+                        "contradicts its own paging"
+                    )
+                    logger.warning("node %s: %s", node_id, reason)
                 break
             if page_total is not None:
                 if page >= page_total:
@@ -715,6 +729,10 @@ class ContentServerClient:
                 )
                 logger.warning("node %s: %s", node_id, reason)
                 break
+        if unnumbered and complete:
+            complete = False
+            reason = f"{unnumbered} version record(s) carried no version number"
+            logger.warning("node %s: %s", node_id, reason)
         return VersionHistory(
             versions=tuple(sorted(versions, key=lambda version: version.version_number)),
             complete=complete,
