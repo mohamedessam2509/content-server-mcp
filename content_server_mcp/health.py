@@ -238,8 +238,11 @@ class HealthService:
             "ready": report["status"] == OK,
             "status": report["status"],
             "checked_at": report["checked_at"],
+            # The reason is built from the caller-facing line for each failing check,
+            # not from the operator's detail: a probe anyone can call was handing out
+            # the probe node's id, the base URL and upstream error text.
             "reason": (
-                "; ".join(f"{check['name']}: {check['detail']}" for check in failing)
+                "; ".join(f"{check['name']}: {_caller_detail(check)}" for check in failing)
                 or "every check passed"
             ),
         }

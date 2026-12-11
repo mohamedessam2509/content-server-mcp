@@ -296,3 +296,42 @@ def test_an_unverified_candidate_survives_a_continuation_across_passes(
     assert service.store.get_node(3004) is None, "the confirmed deletion is tombstoned"
     assert service.store.get_state("search_cursor") == window_until
     assert service.sync.continuation() is None
+
+
+# --- P06: readiness does not repeat the operator's failure detail --------------
+
+
+def test_readiness_does_not_repeat_the_operators_failure_detail(
+    service: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A probe anyone can call was handing out the base URL and upstream error text."""
+    service.health.invalidate_readiness()
+    report = {
+        "status": "degraded",
+        "exit_code": 1,
+        "connector_version": "0.1.0",
+        "checked_at": "2026-12-11T00:00:00+00:00",
+        "checks": [
+            {
+                "name": "upstream",
+                "status": "down",
+                "detail": "GET http://cs.internal.example:8080/otcs/cs.exe failed: connection refused",
+                "data": {},
+            },
+            {
+                "name": "sync_lag",
+                "status": "degraded",
+                "detail": "mirror is 9000s stale",
+                "data": {"lag_seconds": 9000},
+            },
+        ],
+    }
+    monkeypatch.setattr(service.health, "check", lambda **kwargs: report)
+
+    verdict = service.readiness()
+    assert verdict["ready"] is False
+    assert "cs.internal.example" not in verdict["reason"]
+    assert "connection refused" not in verdict["reason"]
+    # The caller still learns which checks failed and how far behind the mirror is.
+    assert "upstream" in verdict["reason"]
+    assert "9000" in verdict["reason"]
