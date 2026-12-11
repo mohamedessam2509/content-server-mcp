@@ -66,7 +66,7 @@ from .models import (
     SearchPage,
     VersionHistory,
 )
-from .transport import Transport
+from .transport import Transport, check_deadline
 
 logger = logging.getLogger(__name__)
 
@@ -741,6 +741,9 @@ class ContentServerClient:
         unnumbered = 0
         discarded_records = 0
         while True:
+            # A version history is followed page by page inside one tool call, so each
+            # page checks the operation's budget rather than only its own request.
+            check_deadline(f"version page {page} of node {node_id}")
             response = self.transport.get(
                 versions_path(self.endpoints, node_id),
                 params=[("order", "asc"), ("page", str(page)), ("limit", str(page_size))],
@@ -990,6 +993,9 @@ class ContentServerClient:
         entries: list[PermissionEntry] = []
         page = 1
         while True:
+            # An ACL refresh is a page walk of its own, and it spends the same
+            # operation budget as the call that triggered it.
+            check_deadline(f"ACL page {page} of node {node_id}")
             response = self.transport.get(
                 node_permissions_path(self.endpoints, node_id),
                 params=[("page", str(page)), ("limit", str(page_size))],

@@ -153,15 +153,18 @@ def cmd_sync(args: argparse.Namespace) -> int:
     _configure_logging(settings.log_level)
     service = ConnectorService.from_settings(settings)
     try:
-        if getattr(args, "reconcile", False):
-            # The recovery path for a root that cannot be trusted: walk the roots
-            # again instead of advancing a cursor, and record that this was asked
-            # for so it is visible in status and health.
-            requested = service.sync.request_reconciliation(reason="operator ran sync --reconcile")
-            result = service.sync_now(mode="full", max_seconds=args.max_seconds)
-            result["reconciliation"] = requested
-        else:
-            result = service.sync_now(mode=args.mode, max_seconds=args.max_seconds)
+        with service.operation():
+            if getattr(args, "reconcile", False):
+                # The recovery path for a root that cannot be trusted: walk the roots
+                # again instead of advancing a cursor, and record that this was asked
+                # for so it is visible in status and health.
+                requested = service.sync.request_reconciliation(
+                    reason="operator ran sync --reconcile"
+                )
+                result = service.sync_now(mode="full", max_seconds=args.max_seconds)
+                result["reconciliation"] = requested
+            else:
+                result = service.sync_now(mode=args.mode, max_seconds=args.max_seconds)
         _emit(result)
         return 0 if result["pass"]["complete"] else 1
     except ConnectorError as exc:
@@ -179,7 +182,8 @@ def cmd_health(args: argparse.Namespace) -> int:
         # The CLI runs on the operator's own host, as the operator's identity: this is
         # where the full diagnostic report belongs. The MCP tool and resource expose
         # only the caller-facing verdict.
-        report = service.health_check(deep=args.deep, operator=True)["health"]
+        with service.operation():
+            report = service.health_check(deep=args.deep, operator=True)["health"]
         _emit(report)
         return int(report["exit_code"])
     finally:
@@ -215,10 +219,11 @@ def cmd_search(args: argparse.Namespace) -> int:
     _configure_logging(settings.log_level)
     service = ConnectorService.from_settings(settings)
     try:
-        if args.local:
-            result = service.local_search(args.query, limit=args.limit, offset=args.offset)
-        else:
-            result = service.search(query=args.query, parent_id=args.parent, limit=args.limit)
+        with service.operation():
+            if args.local:
+                result = service.local_search(args.query, limit=args.limit, offset=args.offset)
+            else:
+                result = service.search(query=args.query, parent_id=args.parent, limit=args.limit)
         _emit(result)
         return 0
     except ConnectorError as exc:

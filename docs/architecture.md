@@ -80,6 +80,22 @@ CLI and from tests without fake MCP plumbing.
   duration of one upstream request, which is acceptable for a single-client
   stdio server and is the reason `cs_sync_now` takes a `max_seconds` bound.
 
+## One deadline per operation
+
+Retries, page walks and ACL refreshes each used to bound themselves, which made one
+tool call as long as the product of them: four retries over a fifty-page walk had no
+upper bound worth naming. A call now runs inside `service.operation()`, which sets one
+`Deadline` (`CSM_OPERATION_DEADLINE_SECONDS`, default 60, `0` for none). The transport
+checks it before every attempt and caps each socket timeout to what is left, the
+version and ACL page loops check it per page, and a wait longer than the remaining
+budget is refused instead of slept through. Running out is `upstream_timeout`, with
+whatever the call had completed already reported.
+
+A `Retry-After` is honoured in both forms RFC 9110 defines - seconds and an HTTP-date -
+and the connector never retries sooner than it asks. When the delay it wants is longer
+than `CSM_BACKOFF_MAX_SECONDS`, the answer is the error with that delay attached, not a
+retry before the server said it would serve one.
+
 ## Failure philosophy
 
 - **Upstream says no** → `upstream_forbidden` / `not_found`; the answer is

@@ -15,6 +15,7 @@ Two rules are enforced here rather than trusted to callers:
 from __future__ import annotations
 
 import base64
+import email.utils
 import json
 import logging
 import random
@@ -24,8 +25,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import timezone
 from typing import Any, Protocol
 
 from .config import Settings
@@ -41,9 +45,115 @@ from .errors import (
 logger = logging.getLogger(__name__)
 
 Sleeper = Callable[[float], None]
+Clock = Callable[[], float]
 
 # scheme, host, port. The one origin this transport will ever send a credential to.
 Origin = tuple[str, str, int]
+
+
+def parse_retry_after(raw: str | None, *, now: float | None = None) -> float | None:
+    """The delay a ``Retry-After`` header asks for, in seconds, or ``None``.
+
+    RFC 9110 defines two forms and a server or gateway may send either: a number of
+    seconds, and an HTTP-date. Only the numeric form used to be read, so a date was
+    treated as "no guidance" and the connector retried after its own backoff - which
+    can be earlier than the server said it would serve the request.
+
+    ``now`` is a POSIX timestamp, for tests; it defaults to the wall clock.
+    """
+    if not raw:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass
+    try:
+        moment = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+    if moment is None:  # pragma: no cover - parsedate_to_datetime raises instead
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    reference = time.time() if now is None else now
+    return max(0.0, moment.timestamp() - reference)
+
+
+@dataclass
+class Deadline:
+    """One budget for a whole operation, not one per HTTP attempt.
+
+    Retries, page walks and ACL refreshes each used to be bounded on their own, so a
+    call could take as long as the product of them: a tool call with four retries over
+    a fifty-page walk was unbounded in practice. An operation gets one deadline and
+    every layer checks the same one.
+
+    ``seconds`` of ``0`` or ``None`` means no deadline, which is what an operator
+    asking for an unbounded pass gets.
+    """
+
+    seconds: float | None = None
+    clock: Clock = time.monotonic
+    started_at: float = field(init=False)
+    expires_at: float | None = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.started_at = self.clock()
+        self.expires_at = None if not self.seconds else self.started_at + float(self.seconds)
+
+    def remaining(self) -> float | None:
+        if self.expires_at is None:
+            return None
+        return self.expires_at - self.clock()
+
+    def expired(self) -> bool:
+        remaining = self.remaining()
+        return remaining is not None and remaining <= 0
+
+    def check(self, what: str) -> None:
+        """Refuse to start ``what`` once the operation's budget is spent."""
+        if self.expired():
+            raise UpstreamTimeout(
+                f"the operation deadline of {float(self.seconds or 0):g}s ran out before "
+                f"{what}; the work done so far is reported by what completed"
+            )
+
+
+_CURRENT_DEADLINE: ContextVar[Deadline | None] = ContextVar("csm_operation_deadline", default=None)
+
+
+@contextmanager
+def operation_deadline(
+    seconds: float | None, *, clock: Clock = time.monotonic
+) -> Iterator[Deadline]:
+    """Give everything inside this block one shared deadline.
+
+    It travels in a context variable rather than through every signature because the
+    layers that need it - the transport, the paging loops in the client, the ACL
+    refresh - are called from everywhere, and threading a parameter through all of them
+    is how one of them ends up not passing it.
+    """
+    deadline = Deadline(seconds, clock=clock)
+    token = _CURRENT_DEADLINE.set(deadline)
+    try:
+        yield deadline
+    finally:
+        _CURRENT_DEADLINE.reset(token)
+
+
+def current_deadline() -> Deadline | None:
+    """The deadline of the operation in flight, if one is set."""
+    return _CURRENT_DEADLINE.get()
+
+
+def check_deadline(what: str) -> None:
+    """Check the operation deadline before a step that could take a while."""
+    deadline = current_deadline()
+    if deadline is not None:
+        deadline.check(what)
 
 
 def origin_of(url: str) -> Origin:
@@ -321,6 +431,9 @@ class Transport:
         refreshed = False
 
         for attempt in range(attempts):
+            # The deadline covers the whole operation: a retry, a page and an ACL
+            # refresh all spend the same budget.
+            check_deadline(f"{method} {path}")
             headers = {"Accept": "application/json", "User-Agent": self.settings.user_agent}
             if content_type:
                 headers["Content-Type"] = content_type
@@ -338,7 +451,13 @@ class Transport:
             started = time.monotonic()
             try:
                 response = self._once(
-                    method, url, headers, body, max_bytes=max_bytes, stream_to=stream_to
+                    method,
+                    url,
+                    headers,
+                    body,
+                    max_bytes=max_bytes,
+                    stream_to=stream_to,
+                    timeout=self._attempt_timeout(),
                 )
             except urllib.error.HTTPError as exc:
                 elapsed = (time.monotonic() - started) * 1000
@@ -353,17 +472,33 @@ class Transport:
                     logger.info("re-authenticating after 401 on %s", path)
                     continue
                 if exc.code == 429:
-                    retry_after = self._retry_after(exc.headers.get("Retry-After"))
+                    retry_after = parse_retry_after(exc.headers.get("Retry-After"))
                     last_error = RateLimited(retry_after, message=f"429 on {path}")
-                    if attempt + 1 < attempts:
+                    if attempt + 1 < attempts and self._may_wait(retry_after):
                         self._backoff(attempt, retry_after)
                         continue
                     raise last_error from exc
                 if exc.code >= 500 and attempt + 1 < attempts:
+                    retry_after = parse_retry_after(exc.headers.get("Retry-After"))
                     last_error = error_for_status(
                         exc.code, error_body, resource=path, node_id=node_id
                     )
-                    self._backoff(attempt, self._retry_after(exc.headers.get("Retry-After")))
+                    if not self._may_wait(retry_after):
+                        # The server asked for longer than this connector will wait.
+                        # Retrying sooner than it asked is not a shorter retry, it is a
+                        # request the server already said it would refuse, so the answer
+                        # is the error with the delay it wanted.
+                        raise UpstreamUnavailable(
+                            f"Content Server returned {exc.code} and asked for a "
+                            f"{float(retry_after or 0):g}s wait, above the "
+                            f"{self.settings.backoff_max_seconds:g}s backoff ceiling",
+                            details={
+                                "status": exc.code,
+                                "retry_after_seconds": retry_after,
+                                "backoff_max_seconds": self.settings.backoff_max_seconds,
+                            },
+                        ) from exc
+                    self._backoff(attempt, retry_after)
                     continue
                 raise error_for_status(
                     exc.code, error_body, resource=path, node_id=node_id
@@ -419,11 +554,14 @@ class Transport:
         *,
         max_bytes: int | None,
         stream_to: str | None,
+        timeout: float | None = None,
     ) -> Response:
         request = urllib.request.Request(url, data=body, headers=headers, method=method)
         started = time.monotonic()
         try:
-            raw = self._opener.open(request, timeout=self.settings.timeout_seconds)
+            raw = self._opener.open(
+                request, timeout=self.settings.timeout_seconds if timeout is None else timeout
+            )
         except urllib.error.HTTPError:
             raise
 
@@ -490,22 +628,38 @@ class Transport:
 
     @staticmethod
     def _retry_after(raw: str | None) -> float | None:
-        if not raw:
-            return None
-        raw = raw.strip()
-        try:
-            return max(0.0, float(raw))
-        except ValueError:
-            return None
+        return parse_retry_after(raw)
+
+    def _attempt_timeout(self) -> float:
+        """The socket timeout for one attempt, never beyond the operation's deadline."""
+        deadline = current_deadline()
+        remaining = deadline.remaining() if deadline is not None else None
+        if remaining is None:
+            return self.settings.timeout_seconds
+        return max(0.001, min(self.settings.timeout_seconds, remaining))
+
+    def _may_wait(self, retry_after: float | None) -> bool:
+        """Whether a wait the server asked for fits inside what this connector will do."""
+        return retry_after is None or retry_after <= self.settings.backoff_max_seconds
 
     def _backoff(self, attempt: int, retry_after: float | None) -> None:
         self.metrics.retries += 1
         if retry_after is not None:
-            delay = min(retry_after, self.settings.backoff_max_seconds)
+            # The server named this delay. Waiting less is not a shorter retry: it is a
+            # request sent before the server said it would serve one.
+            delay = retry_after
         else:
             base = self.settings.backoff_base_seconds * (2**attempt)
             jitter = self._rng.uniform(0, self.settings.backoff_base_seconds)
             delay = min(base + jitter, self.settings.backoff_max_seconds)
+        deadline = current_deadline()
+        remaining = deadline.remaining() if deadline is not None else None
+        if remaining is not None and delay > remaining:
+            # Sleeping past the operation's deadline only guarantees the work is thrown
+            # away after the caller has waited for it.
+            raise UpstreamTimeout(
+                f"a {delay:.2f}s wait would pass the operation deadline with {remaining:.2f}s left"
+            )
         logger.debug("backing off %.2fs after attempt %d", delay, attempt + 1)
         self._sleep(delay)
 

@@ -189,6 +189,9 @@ class Settings:
     verify_tls: bool = True
     ca_bundle: str | None = None
     timeout_seconds: float = 30.0
+    # One budget for a whole tool call, across retries, page walks and ACL refreshes.
+    # 0 disables it, which is what an operator running a long sync by hand wants.
+    operation_deadline_seconds: float = 60.0
     max_retries: int = 4
     backoff_base_seconds: float = 0.5
     backoff_max_seconds: float = 20.0
@@ -335,6 +338,11 @@ class Settings:
             ca_bundle=(get("CA_BUNDLE") or None),
             timeout_seconds=_float(
                 get("TIMEOUT_SECONDS", "30") or "30", field_name="CSM_TIMEOUT_SECONDS", minimum=1.0
+            ),
+            operation_deadline_seconds=_float(
+                get("OPERATION_DEADLINE_SECONDS", "60") or "60",
+                field_name="CSM_OPERATION_DEADLINE_SECONDS",
+                minimum=0.0,
             ),
             max_retries=_int(
                 get("MAX_RETRIES", "4") or "4", field_name="CSM_MAX_RETRIES", minimum=0, maximum=10

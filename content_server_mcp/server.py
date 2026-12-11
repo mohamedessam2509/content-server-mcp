@@ -74,9 +74,19 @@ caller_identity_required - there is no fallback to the process credential.
 """
 
 
-def _safe(call: Callable[..., dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+def _safe(
+    service: ConnectorService, call: Callable[..., dict[str, Any]], **kwargs: Any
+) -> dict[str, Any]:
+    """Run one tool call under the operation's deadline, and return failures as values.
+
+    The deadline is per tool call, not per HTTP attempt: retries, page walks and ACL
+    refreshes inside one call share it, so a call cannot take the product of all of
+    them. A call that runs out of time comes back as ``upstream_timeout`` with what
+    completed rather than as a hang.
+    """
     try:
-        return call(**kwargs)
+        with service.operation():
+            return call(**kwargs)
     except ConnectorError as exc:
         logger.info("tool call failed: %s: %s", exc.code, exc.message)
         return {"ok": False, "error": exc.to_dict()}
@@ -165,7 +175,13 @@ def build_server(service: ConnectorService) -> MCPServer:
         page: int = 1,
     ) -> dict[str, Any]:
         return _safe(
-            service.search, query=query, where=where, parent_id=parent_id, limit=limit, page=page
+            service,
+            service.search,
+            query=query,
+            where=where,
+            parent_id=parent_id,
+            limit=limit,
+            page=page,
         )
 
     @server.tool(
@@ -185,7 +201,7 @@ def build_server(service: ConnectorService) -> MCPServer:
         ),
     )
     def cs_local_search(query: str, limit: int = 25, offset: int = 0) -> dict[str, Any]:
-        return _safe(service.local_search, query=query, limit=limit, offset=offset)
+        return _safe(service, service.local_search, query=query, limit=limit, offset=offset)
 
     # ---- nodes --------------------------------------------------------
 
@@ -197,14 +213,14 @@ def build_server(service: ConnectorService) -> MCPServer:
         ),
     )
     def cs_get_node(node_id: int) -> dict[str, Any]:
-        return _safe(service.get_node, node_id=node_id)
+        return _safe(service, service.get_node, node_id=node_id)
 
     @server.tool(
         name="cs_list_children",
         description="List the children of a folder or other container, one page at a time.",
     )
     def cs_list_children(node_id: int, page: int = 1, limit: int = 100) -> dict[str, Any]:
-        return _safe(service.list_children, node_id=node_id, page=page, limit=limit)
+        return _safe(service, service.list_children, node_id=node_id, page=page, limit=limit)
 
     @server.tool(
         name="cs_list_versions",
@@ -216,7 +232,7 @@ def build_server(service: ConnectorService) -> MCPServer:
         ),
     )
     def cs_list_versions(node_id: int) -> dict[str, Any]:
-        return _safe(service.list_versions, node_id=node_id)
+        return _safe(service, service.list_versions, node_id=node_id)
 
     @server.tool(
         name="cs_list_renditions",
@@ -228,7 +244,7 @@ def build_server(service: ConnectorService) -> MCPServer:
         ),
     )
     def cs_list_renditions(node_id: int, version: int | None = None) -> dict[str, Any]:
-        return _safe(service.list_renditions, node_id=node_id, version=version)
+        return _safe(service, service.list_renditions, node_id=node_id, version=version)
 
     @server.tool(
         name="cs_fetch_rendition",
@@ -250,7 +266,11 @@ def build_server(service: ConnectorService) -> MCPServer:
         node_id: int, rendition_type: str | None = None, version: int | None = None
     ) -> dict[str, Any]:
         return _safe(
-            service.fetch_rendition, node_id=node_id, rendition_type=rendition_type, version=version
+            service,
+            service.fetch_rendition,
+            node_id=node_id,
+            rendition_type=rendition_type,
+            version=version,
         )
 
     @server.tool(
@@ -264,7 +284,7 @@ def build_server(service: ConnectorService) -> MCPServer:
         ),
     )
     def cs_permissions(node_id: int) -> dict[str, Any]:
-        return _safe(service.permissions, node_id=node_id)
+        return _safe(service, service.permissions, node_id=node_id)
 
     @server.tool(
         name="cs_audit",
@@ -290,6 +310,7 @@ def build_server(service: ConnectorService) -> MCPServer:
         include_labels: bool = False,
     ) -> dict[str, Any]:
         return _safe(
+            service,
             service.audit,
             node_id=node_id,
             since=since,
@@ -306,7 +327,7 @@ def build_server(service: ConnectorService) -> MCPServer:
         description="Which identity and permission mode the connector is acting with.",
     )
     def cs_whoami() -> dict[str, Any]:
-        return _safe(service.whoami)
+        return _safe(service, service.whoami)
 
     @server.tool(
         name="cs_health",
@@ -317,14 +338,14 @@ def build_server(service: ConnectorService) -> MCPServer:
         ),
     )
     def cs_health(deep: bool = False) -> dict[str, Any]:
-        return _safe(service.health_check, deep=deep)
+        return _safe(service, service.health_check, deep=deep)
 
     @server.tool(
         name="cs_sync_status",
         description="Mirror freshness: node counts, cursor age, lag, last pass and last error.",
     )
     def cs_sync_status() -> dict[str, Any]:
-        return _safe(service.sync_status)
+        return _safe(service, service.sync_status)
 
     @server.tool(
         name="cs_sync_now",
@@ -339,7 +360,7 @@ def build_server(service: ConnectorService) -> MCPServer:
         ),
     )
     def cs_sync_now(mode: str = "incremental", max_seconds: float = 60.0) -> dict[str, Any]:
-        return _safe(service.sync_now, mode=mode, max_seconds=max_seconds)
+        return _safe(service, service.sync_now, mode=mode, max_seconds=max_seconds)
 
     @server.tool(
         name="cs_changes",
@@ -353,7 +374,7 @@ def build_server(service: ConnectorService) -> MCPServer:
         ),
     )
     def cs_changes(since_seq: int = 0, limit: int = 100) -> dict[str, Any]:
-        return _safe(service.changes, since_seq=since_seq, limit=limit)
+        return _safe(service, service.changes, since_seq=since_seq, limit=limit)
 
     # ---- resources ----------------------------------------------------
 

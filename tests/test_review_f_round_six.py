@@ -235,3 +235,257 @@ def test_sync_now_refuses_a_mode_and_a_duration_it_cannot_use(service: Any) -> N
     assert result.structured_content is not None
     assert result.structured_content["ok"] is False
     assert result.structured_content["error"]["code"] == "invalid_request"
+
+
+# --- C03: an OTDS outage is not a rejected credential --------------------------
+
+
+class OtdsTransport:
+    """A transport whose OTDS calls fail with one prepared status."""
+
+    def __init__(self, status: int, body: str = "", headers: dict[str, str] | None = None) -> None:
+        self.status = status
+        self.body = body
+        self.headers = headers or {}
+
+    def open_absolute(self, request: Any, *, allowed_origin: str) -> Any:
+        import io
+        import urllib.error
+
+        raise urllib.error.HTTPError(
+            request.full_url, self.status, "failed", self.headers, io.BytesIO(self.body.encode())
+        )
+
+
+def _otds_settings(**overrides: Any) -> Any:
+    from content_server_mcp.config import Settings
+
+    base: dict[str, Any] = {
+        "base_url": "http://example.invalid/otcs/cs.exe",
+        "auth_mode": "otds_ticket",
+        "otds_url": "https://otds.example/",
+        "username": "svc",
+        "password": "secret",
+    }
+    base.update(overrides)
+    return Settings(**base)
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+def test_an_otds_service_error_is_not_reported_as_bad_credentials(status: int) -> None:
+    from content_server_mcp.auth import OtdsTicketAuth
+    from content_server_mcp.errors import UpstreamUnavailable
+
+    auth = OtdsTicketAuth(OtdsTransport(status, "<html>gateway</html>"), _otds_settings())  # type: ignore[arg-type]
+    with pytest.raises(UpstreamUnavailable) as excinfo:
+        auth.headers()
+    assert excinfo.value.retryable is True
+
+
+def test_an_otds_refusal_of_the_credentials_stays_an_auth_failure() -> None:
+    from content_server_mcp.auth import OtdsTicketAuth
+    from content_server_mcp.errors import UpstreamAuthFailed
+
+    auth = OtdsTicketAuth(OtdsTransport(401, '{"error":"invalid_grant"}'), _otds_settings())  # type: ignore[arg-type]
+    with pytest.raises(UpstreamAuthFailed) as excinfo:
+        auth.headers()
+    assert excinfo.value.retryable is False
+
+
+def test_an_otds_token_service_error_is_not_an_auth_failure() -> None:
+    from content_server_mcp.auth import BearerAuth
+    from content_server_mcp.errors import UpstreamUnavailable
+
+    settings = _otds_settings(auth_mode="bearer", otds_client_id="id", otds_client_secret="secret")
+    auth = BearerAuth(OtdsTransport(503), settings)  # type: ignore[arg-type]
+    with pytest.raises(UpstreamUnavailable):
+        auth.headers()
+
+
+# --- C04: Retry-After is honoured in both forms, and never retried early ------
+
+
+def test_parse_retry_after_reads_seconds_and_http_dates() -> None:
+    import email.utils
+
+    from content_server_mcp.transport import parse_retry_after
+
+    assert parse_retry_after("5") == 5.0
+    assert parse_retry_after(" 0 ") == 0.0
+    assert parse_retry_after(None) is None
+    assert parse_retry_after("soon") is None
+    now = 1_800_000_000.0
+    header = email.utils.formatdate(now + 120, usegmt=True)
+    assert parse_retry_after(header, now=now) == pytest.approx(120, abs=1)
+
+
+def _failing_transport(make_settings: Any, status: int, headers: dict[str, str], **env: str) -> Any:
+    import io
+    import urllib.error
+
+    from content_server_mcp.auth import build_auth
+    from content_server_mcp.transport import Transport
+
+    settings = make_settings("http://example.invalid/otcs/cs.exe", **env)
+    sleeps: list[float] = []
+    transport = Transport(settings, sleeper=sleeps.append)
+    transport.auth = build_auth(transport, settings)
+
+    def once(*args: Any, **kwargs: Any) -> Any:
+        raise urllib.error.HTTPError(
+            "http://example.invalid/otcs/cs.exe/api/v2/nodes/1",
+            status,
+            "failed",
+            headers,
+            io.BytesIO(b""),
+        )
+
+    transport._once = once  # type: ignore[method-assign]
+    return transport, sleeps
+
+
+def test_a_retry_after_longer_than_the_backoff_ceiling_is_not_retried_early(
+    make_settings: Any,
+) -> None:
+    from content_server_mcp.errors import RateLimited
+
+    transport, sleeps = _failing_transport(
+        make_settings, 429, {"Retry-After": "120"}, CSM_BACKOFF_MAX_SECONDS="5"
+    )
+    with pytest.raises(RateLimited) as excinfo:
+        transport.get("/api/v2/nodes/1")
+    assert sleeps == [], "it waited and retried instead of reporting the delay it was given"
+    assert excinfo.value.details["retry_after_seconds"] == 120
+
+
+def test_a_retry_after_that_fits_is_waited_exactly(make_settings: Any) -> None:
+    from content_server_mcp.errors import RateLimited
+
+    transport, sleeps = _failing_transport(
+        make_settings, 429, {"Retry-After": "3"}, CSM_BACKOFF_MAX_SECONDS="20", CSM_MAX_RETRIES="1"
+    )
+    with pytest.raises(RateLimited):
+        transport.get("/api/v2/nodes/1")
+    assert sleeps == [3.0], "the server's own delay is the delay, not a capped one"
+
+
+def test_an_http_date_retry_after_is_waited_not_ignored(make_settings: Any) -> None:
+    import email.utils
+    import time
+
+    from content_server_mcp.errors import RateLimited
+
+    header = email.utils.formatdate(time.time() + 4, usegmt=True)
+    transport, sleeps = _failing_transport(
+        make_settings,
+        429,
+        {"Retry-After": header},
+        CSM_BACKOFF_MAX_SECONDS="30",
+        CSM_MAX_RETRIES="1",
+    )
+    with pytest.raises(RateLimited):
+        transport.get("/api/v2/nodes/1")
+    assert sleeps, "a date form was read as no guidance at all"
+    assert 0 < sleeps[0] <= 5
+
+
+# --- C05: one deadline covers retries, pages and ACL refreshes ----------------
+
+
+def test_an_operation_deadline_stops_the_retry_loop(make_settings: Any) -> None:
+    import urllib.error
+
+    from content_server_mcp.auth import build_auth
+    from content_server_mcp.errors import UpstreamTimeout
+    from content_server_mcp.transport import Transport, operation_deadline
+
+    settings = make_settings("http://example.invalid/otcs/cs.exe", CSM_MAX_RETRIES="6")
+    now = [0.0]
+    transport = Transport(settings, sleeper=lambda delay: None)
+    transport.auth = build_auth(transport, settings)
+    attempts: list[int] = []
+
+    def once(*args: Any, **kwargs: Any) -> Any:
+        attempts.append(1)
+        now[0] += 6.0
+        raise urllib.error.URLError("boom")
+
+    transport._once = once  # type: ignore[method-assign]
+    with operation_deadline(10.0, clock=lambda: now[0]), pytest.raises(UpstreamTimeout):
+        transport.get("/api/v2/nodes/1")
+    assert len(attempts) < 6, "the deadline did not stop the retries"
+
+
+def test_a_wait_longer_than_the_deadline_is_not_awaited(make_settings: Any) -> None:
+    import urllib.error
+
+    from content_server_mcp.auth import build_auth
+    from content_server_mcp.errors import UpstreamTimeout
+    from content_server_mcp.transport import Transport, operation_deadline
+
+    settings = make_settings(
+        "http://example.invalid/otcs/cs.exe",
+        CSM_MAX_RETRIES="6",
+        CSM_BACKOFF_BASE_SECONDS="1",
+    )
+    now = [0.0]
+    slept: list[float] = []
+
+    def sleeper(delay: float) -> None:
+        slept.append(delay)
+        now[0] += delay
+
+    transport = Transport(settings, sleeper=sleeper)
+    transport.auth = build_auth(transport, settings)
+    transport._once = lambda *a, **k: (_ for _ in ()).throw(urllib.error.URLError("boom"))  # type: ignore[method-assign]
+
+    with operation_deadline(2.5, clock=lambda: now[0]), pytest.raises(UpstreamTimeout):
+        transport.get("/api/v2/nodes/1")
+    assert len(slept) == 1 and slept[0] < 2.5, "it slept past the deadline instead of reporting it"
+
+
+def test_a_page_walk_stops_at_the_operation_deadline() -> None:
+    """Pagination used to be bounded per page, so a walk had no ceiling of its own."""
+    from content_server_mcp.client import ContentServerClient
+    from content_server_mcp.config import Settings
+    from content_server_mcp.errors import UpstreamTimeout
+    from content_server_mcp.transport import Transport, operation_deadline
+
+    settings = Settings(base_url="http://example.invalid/otcs/cs.exe")
+    transport = Transport(settings)
+    client = ContentServerClient(settings, transport)
+    pages: list[int] = []
+    now = [0.0]
+
+    class Page:
+        def json(self) -> dict[str, Any]:
+            page = len(pages) + 1
+            pages.append(page)
+            now[0] += 1.0
+            return {
+                "results": [
+                    {
+                        "data": {
+                            "versions": [
+                                {"version_number": page * 100 + index} for index in range(100)
+                            ]
+                        }
+                    }
+                ]
+            }
+
+    transport.get = lambda *a, **k: Page()  # type: ignore[method-assign]
+    with operation_deadline(3.0, clock=lambda: now[0]), pytest.raises(UpstreamTimeout):
+        client.list_versions(3001)
+    assert len(pages) < 5, "the page walk ignored the operation deadline"
+
+
+def test_a_tool_call_runs_inside_one_operation_deadline(service: Any) -> None:
+    from content_server_mcp.transport import current_deadline
+
+    assert current_deadline() is None
+    with service.operation():
+        deadline = current_deadline()
+        assert deadline is not None
+        assert deadline.seconds == service.settings.operation_deadline_seconds
+    assert current_deadline() is None

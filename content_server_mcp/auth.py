@@ -27,7 +27,13 @@ from typing import Any
 
 from .config import Settings
 from .endpoints import DEFAULT_ENDPOINTS, Endpoints
-from .errors import ConnectorError, ProtocolError, UpstreamAuthFailed
+from .errors import (
+    ConnectorError,
+    ProtocolError,
+    RateLimited,
+    UpstreamAuthFailed,
+    UpstreamUnavailable,
+)
 from .transport import Transport, basic_auth_header
 
 logger = logging.getLogger(__name__)
@@ -197,10 +203,8 @@ class OtdsTicketAuth:
             with self._transport.open_absolute(request, allowed_origin=origin) as response:
                 return dict(json.loads(response.read().decode()))
         except urllib.error.HTTPError as exc:
-            raise UpstreamAuthFailed(f"OTDS rejected the credentials ({exc.code})") from exc
+            raise _otds_error(exc.code, _error_body(exc), url) from exc
         except urllib.error.URLError as exc:
-            from .errors import UpstreamUnavailable
-
             raise UpstreamUnavailable(f"cannot reach OTDS at {url}: {exc.reason}") from exc
 
 
@@ -278,10 +282,8 @@ class BearerAuth:
             with self._transport.open_absolute(request, allowed_origin=otds_url) as response:
                 payload = json.loads(response.read().decode())
         except urllib.error.HTTPError as exc:
-            raise UpstreamAuthFailed(f"OTDS token request failed ({exc.code})") from exc
+            raise _otds_error(exc.code, _error_body(exc), otds_url) from exc
         except urllib.error.URLError as exc:
-            from .errors import UpstreamUnavailable
-
             raise UpstreamUnavailable(f"cannot reach OTDS: {exc.reason}") from exc
         token = payload.get("access_token")
         if not token:
@@ -305,6 +307,44 @@ def build_auth(
     if settings.auth_mode == "otds_ticket":
         return OtdsTicketAuth(transport, settings, endpoints)
     raise ConnectorError(code="config_error", message=f"unknown auth mode {settings.auth_mode!r}")
+
+
+def _error_body(exc: Exception) -> str:
+    """The body of an HTTPError, trimmed, for classification and for a log line."""
+    reader = getattr(exc, "read", None)
+    if reader is None:
+        return ""
+    try:
+        body: str = reader().decode("utf-8", errors="replace")[:400]
+    except Exception:  # pragma: no cover - defensive
+        return ""
+    return body
+
+
+def _otds_error(status: int, body: str, url: str) -> ConnectorError:
+    """Classify an OTDS HTTP failure.
+
+    Every status used to become ``UpstreamAuthFailed``, so a 503 from OTDS - a
+    temporary service error - was reported as "OTDS rejected the credentials". An
+    operator then looks for a wrong password while a gateway restarts, and the health
+    report's auth check says the credential is bad when the service is.
+
+    Only 400/401/403 are about the credential; 429 and 5xx are the service, and the
+    rest is an endpoint that did not answer as documented.
+    """
+    trimmed = " ".join(body.split())[:200]
+    if status in (400, 401, 403):
+        return UpstreamAuthFailed(f"OTDS rejected the credentials ({status}): {trimmed}")
+    if status == 429:
+        return RateLimited(None, message=f"OTDS rate limited the request ({status}): {trimmed}")
+    if status >= 500:
+        return UpstreamUnavailable(
+            f"OTDS is unavailable ({status}): {trimmed}",
+            details={"status": status, "url": url},
+        )
+    return ProtocolError(
+        f"OTDS answered {status}: {trimmed}", details={"status": status, "url": url}
+    )
 
 
 def _ttl_from(headers: dict[str, str], default: float) -> float:

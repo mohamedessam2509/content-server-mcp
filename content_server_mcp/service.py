@@ -42,7 +42,7 @@ from .models import ChangeRecord, Node, NodeVersion
 from .permissions import SEE, SEE_CONTENTS, PermissionMirror, acl_age_seconds, entries_for_identity
 from .store import Store
 from .sync import SyncEngine
-from .transport import Transport
+from .transport import Deadline, Transport, operation_deadline
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +143,18 @@ class ConnectorService:
 
     def close(self) -> None:
         self.store.close()
+
+    @contextmanager
+    def operation(self) -> Iterator[Deadline]:
+        """One budget for a whole tool call: retries, pages and ACL refreshes share it.
+
+        Each layer used to bound itself, so one call could take as long as the product
+        of them. Everything that talks to Content Server inside the block checks the
+        same deadline, and a call that runs out of it fails as ``upstream_timeout``
+        instead of spending minutes on retries nobody is waiting for.
+        """
+        with operation_deadline(self.settings.operation_deadline_seconds) as deadline:
+            yield deadline
 
     # ---- caller identity ----------------------------------------------
 
