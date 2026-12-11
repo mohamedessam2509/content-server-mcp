@@ -374,3 +374,27 @@ def test_a_member_named_public_is_not_the_public_grant() -> None:
     )
     member_mirror = PermissionMirror(member_settings, member_settings.identity)
     assert member_mirror.rights_for([in_group]) == frozenset({"see"})
+
+
+# --- F05: an exhausted scan budget is not the end of the result set ------------
+
+
+def test_a_search_that_stops_at_its_scan_budget_does_not_say_it_is_done(
+    mirrored_service: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gate ran before the page cut, but the scan budget still claimed the end."""
+    import content_server_mcp.service as service_module
+
+    bob = mirrored_service("bob", groups="Engineering")
+    bob.sync.run(mode="full")
+    monkeypatch.setattr(service_module, "LOCAL_SEARCH_SCAN_LIMIT", 2)
+
+    page = bob.local_search("", limit=3)
+    assert page["count"] < 3, "the budget cut the scan short of the limit"
+    assert page["scanned"] >= 2
+    assert page["has_more"] is True, "rows remain beyond the scan, so there is more"
+
+    # And there really are more rows than the page showed.
+    wide = bob.local_search("", limit=100)
+    assert wide["count"] > page["count"]
+

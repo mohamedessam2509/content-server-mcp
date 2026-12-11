@@ -837,6 +837,7 @@ class ConnectorService:
         scanned = 0
         undetermined: list[int] = []
         exhausted = False
+        budget_hit = False
         chunk = max(1, min(limit, LOCAL_SEARCH_CHUNK))
         offset = 0
         while len(visible) < limit:
@@ -861,6 +862,10 @@ class ConnectorService:
                     if len(visible) >= limit:
                         break
             if scanned >= LOCAL_SEARCH_SCAN_LIMIT:
+                # The scan budget stopped the walk, not the end of the match set. Ask
+                # whether a row remains, so the answer does not claim there is nothing
+                # more when the connector simply stopped looking.
+                budget_hit = True
                 break
         if undetermined:
             # The condition, not the objects: how many rows could not be authorized and
@@ -877,6 +882,8 @@ class ConnectorService:
                 "some mirrored rows could not be authorized from their ACL, so this search "
                 "cannot be presented as a complete answer"
             )
+        if budget_hit and len(visible) < limit:
+            budget_hit = bool(self.store.local_search(query, limit=1, offset=offset))
         return {
             "ok": True,
             "nodes": visible,
@@ -884,7 +891,7 @@ class ConnectorService:
             "source": "mirror",
             "mirror_lag_seconds": self.sync.status().get("lag_seconds"),
             "scanned": scanned,
-            "has_more": not exhausted and len(visible) >= limit,
+            "has_more": budget_hit or (not exhausted and len(visible) >= limit),
         }
 
     def changes(self, *, since_seq: int = 0, limit: int = 100) -> dict[str, Any]:
