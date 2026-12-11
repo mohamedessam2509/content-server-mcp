@@ -24,6 +24,8 @@ from collections.abc import Callable
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from . import __version__
 from .errors import ConnectorError
@@ -63,6 +65,10 @@ def build_server(service: ConnectorService) -> MCPServer:
         version=__version__,
         instructions=INSTRUCTIONS,
     )
+
+    @server.custom_route("/health", methods=["GET"])  # type: ignore[untyped-decorator]
+    async def http_health(_request: Request) -> JSONResponse:
+        return JSONResponse({"status": "ok"})
 
     # ---- search -------------------------------------------------------
 

@@ -51,7 +51,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
         settings.permission_mode,
     )
     try:
-        server.run(transport)
+        if transport == "streamable-http":
+            server.run(
+                transport,
+                host=args.host,
+                port=args.port,
+                stateless_http=args.stateless_http,
+            )
+        else:
+            server.run(transport)
     finally:
         service.close()
     return 0
@@ -141,6 +149,13 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["stdio", "sse", "streamable-http"],
         default="stdio",
         help="MCP transport (stdio is what MCP clients launch)",
+    )
+    serve.add_argument("--host", default="127.0.0.1", help="bind address for HTTP transports")
+    serve.add_argument("--port", type=int, default=8000, help="port for HTTP transports")
+    serve.add_argument(
+        "--stateless-http",
+        action="store_true",
+        help="disable HTTP session state for Streamable HTTP transport",
     )
     serve.set_defaults(func=cmd_serve)
 

@@ -18,8 +18,8 @@ jobs:
     name: lint and types
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -37,10 +37,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.12", "3.13", "3.14", "3.15"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -52,8 +52,8 @@ jobs:
     name: cli against the simulator
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -94,14 +94,111 @@ jobs:
           fi
 
   docker:
-    name: docker image
+    name: docker image runs MCP against simulator
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: build
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: install MCP client for the end-to-end probe
+        run: pip install -e .
+      - name: build image
         run: docker build -t content-server-mcp:ci .
-      - name: smoke
-        run: docker run --rm content-server-mcp:ci --version
-      - name: runs as non-root
+      - name: verify version and non-root user
         run: |
+          docker run --rm content-server-mcp:ci --version
           test "$(docker run --rm --entrypoint id content-server-mcp:ci -u)" != "0"
+      - name: start simulator and connector containers
+        run: |
+          docker network create csm-ci
+          docker run -d --name csm-simulator --network csm-ci --network-alias simulator \
+            --entrypoint python content-server-mcp:ci \
+            -m content_server_mcp.simulator --host 0.0.0.0 --port 8080
+          docker run -d --name csm-connector --network csm-ci -p 8000:8000 \
+            -e CSM_BASE_URL=http://simulator:8080/otcs/cs.exe \
+            -e CSM_USERNAME=admin -e CSM_PASSWORD=sim-password \
+            -e CSM_DB_PATH=/tmp/container-e2e.db \
+            -e CSM_SYNC_ROOTS=2000 -e CSM_RENDITION_CACHE_DIR=/tmp/container-renditions \
+            content-server-mcp:ci serve --transport streamable-http --host 0.0.0.0 --stateless-http
+          for _ in $(seq 1 100); do
+            if curl --fail --silent http://127.0.0.1:8000/health; then exit 0; fi
+            sleep 0.2
+          done
+          echo "connector health endpoint did not become ready"
+          docker logs csm-connector
+          exit 1
+      - name: wait for health and call MCP tools through the running image
+        run: |
+          python - <<'PY'
+          import json
+          from urllib.request import Request, urlopen
+
+          endpoint = "http://127.0.0.1:8000/mcp"
+          protocol_version = "2025-03-26"
+
+          with urlopen("http://127.0.0.1:8000/health", timeout=10) as response:
+              health_endpoint = json.load(response)
+          assert health_endpoint == {"status": "ok"}, health_endpoint
+          print("HTTP /health readiness endpoint returned status=ok", flush=True)
+
+          def rpc(request_id, method, params=None, *, notification=False):
+              headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+              if method != "initialize":
+                  headers["MCP-Protocol-Version"] = protocol_version
+              payload = {"jsonrpc": "2.0", "method": method}
+              if not notification:
+                  payload["id"] = request_id
+              if params is not None:
+                  payload["params"] = params
+              request = Request(endpoint, data=json.dumps(payload).encode(), headers=headers)
+              with urlopen(request, timeout=30) as response:
+                  status = response.status
+                  content_type = response.headers.get("content-type", "")
+                  text = response.read().decode()
+              if notification:
+                  assert status == 202, text
+                  return None
+              if "text/event-stream" in content_type:
+                  text = next(line[6:] for line in text.splitlines() if line.startswith("data: "))
+              result = json.loads(text)
+              assert "error" not in result, result
+              return result["result"]
+
+          initialized = rpc(1, "initialize", {
+                  "protocolVersion": protocol_version,
+                  "capabilities": {},
+                  "clientInfo": {"name": "container-ci-probe", "version": "1.0"},
+          })
+          assert initialized["serverInfo"]["name"] == "content-server", initialized
+          rpc(None, "notifications/initialized", notification=True)
+
+          synced = rpc(2, "tools/call", {
+                  "name": "cs_sync_now", "arguments": {"mode": "full"}
+          })
+          sync_data = json.loads(synced["content"][0]["text"])
+          assert sync_data.get("ok") is True, sync_data
+          print("MCP cs_sync_now(full) completed against the in-network simulator", flush=True)
+
+          health = rpc(3, "tools/call", {"name": "cs_health", "arguments": {}})
+          health_data = json.loads(health["content"][0]["text"])
+          assert health_data["health"]["status"] == "ok", health_data
+          print(f"MCP cs_health returned status={health_data['health']['status']}", flush=True)
+
+          children = rpc(4, "tools/call", {
+                  "name": "cs_list_children",
+                  "arguments": {"node_id": 2000, "limit": 10},
+          })
+          result = json.loads(children["content"][0]["text"])
+          assert result.get("ok") is True, result
+          names = {node["name"] for node in result["children"]}
+          assert {"Policies", "Contracts", "Engineering", "HR"} <= names, names
+          print(f"MCP cs_list_children(2000) returned simulator folders: {sorted(names)}", flush=True)
+          PY
+      - name: clean up containers
+        if: always()
+        run: |
+          docker logs csm-connector || true
+          docker rm -f csm-connector csm-simulator || true
+          docker network rm csm-ci || true
