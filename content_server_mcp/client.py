@@ -275,6 +275,35 @@ def rendition_items(payload: Any) -> list[dict[str, Any]]:
     return found
 
 
+def rendition_listing_is_empty(payload: Any) -> bool:
+    """Whether a rendition response genuinely carries no records.
+
+    "No records" and "records I could not read" are different answers, and only the
+    first may be used to confirm that a rendition is absent. An envelope this client
+    does not recognise, or records without a ``rendition_type``/``file_name``, mean
+    the answer could not be read - so this returns False for them and the caller
+    keeps the upstream error instead of reporting "this document has no PDF".
+    """
+    if not isinstance(payload, dict):
+        return False
+
+    def empty(value: Any) -> bool:
+        if value is None:
+            return True
+        if isinstance(value, (list, dict, str)):
+            return len(value) == 0
+        return False
+
+    blocks: list[Any] = []
+    results = payload.get("results")
+    if isinstance(results, dict):
+        blocks.extend([results.get("data"), results.get("collection")])
+    elif isinstance(results, list):
+        blocks.extend(item.get("data") if isinstance(item, dict) else None for item in results)
+    blocks.extend([payload.get("data"), payload.get("collection")])
+    return all(empty(block) for block in blocks)
+
+
 def paging_info(payload: Any) -> dict[str, int | None]:
     """``total_count`` and ``page_total`` from wherever the release put paging.
 
@@ -689,7 +718,16 @@ class ContentServerClient:
             version_renditions_path(self.endpoints, node_id, version_number)
         )
         payload = response.json()
+        require_results_envelope(payload, "GET /api/v2/nodes/{id}/versions/{n}/renditions")
         records = rendition_items(payload)
+        if not records and not rendition_listing_is_empty(payload):
+            # The envelope was recognised but its records were not readable: that is
+            # a protocol error, not "this version has no renditions", and the caller
+            # must not use it to confirm absence.
+            raise ProtocolError(
+                f"the rendition listing for node {node_id} v{version_number} could not be read",
+                details={"node_id": node_id, "version_number": version_number},
+            )
         logger.debug(
             "renditions for node %s v%s: %d record(s) from envelope %s",
             node_id,

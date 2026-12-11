@@ -97,6 +97,12 @@ answers an absent rendition with a generic 500 and no 404. A 500 alone does not
 prove absence, so the connector confirms it against the rendition list - the type
 must be missing from a listing it could actually read - and otherwise leaves the
 upstream error as `upstream_unavailable`. 502/503/504 are always an outage.
+A rendition 500 is confirmed as `rendition_missing` only by a listing that was
+read successfully and genuinely carries no such type. A listing this client cannot
+read - an unrecognised envelope, or records without a `rendition_type` - is a
+protocol error, so the original upstream error stands: "this document has no PDF"
+is a wrong answer an agent cannot check.
+
 Refuses a body above `CSM_RENDITION_MAX_BYTES` and a mime type outside
 `CSM_RENDITION_MIME_ALLOWLIST` with `capability_unsupported` - a cap that is
 enforced mid-stream, so a lying `Content-Length` does not help. The allowlist is

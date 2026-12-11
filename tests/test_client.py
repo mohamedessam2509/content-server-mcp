@@ -721,3 +721,86 @@ def test_a_503_on_rendition_content_stays_an_outage(tmp_path: Any) -> None:
         client.download_rendition(
             3001, rendition_type="pdf", version_number=2, cache_dir=str(tmp_path)
         )
+
+
+def test_a_malformed_rendition_listing_does_not_confirm_absence() -> None:
+    """A 500 plus an unreadable listing is an upstream error, not a missing rendition."""
+    from content_server_mcp.errors import UpstreamUnavailable
+
+    settings = Settings.from_env(
+        {
+            "CSM_BASE_URL": "https://cs.example.com/otcs/cs.exe",
+            "CSM_USERNAME": "svc",
+            "CSM_PASSWORD": PASSWORD,
+        }
+    )
+    transport = _RenditionTransport(
+        listing={"results": {"data": [{"unexpected": "shape"}]}}, download_status=500
+    )
+    client = ContentServerClient(settings, transport)  # type: ignore[arg-type]
+    with pytest.raises(UpstreamUnavailable):
+        client.download_rendition(3001, rendition_type="pdf", version_number=1, cache_dir="/tmp")
+
+
+def test_a_valid_empty_rendition_listing_confirms_absence() -> None:
+    from content_server_mcp.errors import RenditionMissing
+
+    settings = Settings.from_env(
+        {
+            "CSM_BASE_URL": "https://cs.example.com/otcs/cs.exe",
+            "CSM_USERNAME": "svc",
+            "CSM_PASSWORD": PASSWORD,
+        }
+    )
+    transport = _RenditionTransport(listing={"data": []}, download_status=500)
+    client = ContentServerClient(settings, transport)  # type: ignore[arg-type]
+    with pytest.raises(RenditionMissing):
+        client.download_rendition(3001, rendition_type="pdf", version_number=1, cache_dir="/tmp")
+
+
+def test_a_listing_that_carries_the_type_keeps_the_upstream_error() -> None:
+    from content_server_mcp.errors import UpstreamUnavailable
+
+    settings = Settings.from_env(
+        {
+            "CSM_BASE_URL": "https://cs.example.com/otcs/cs.exe",
+            "CSM_USERNAME": "svc",
+            "CSM_PASSWORD": PASSWORD,
+        }
+    )
+    transport = _RenditionTransport(
+        listing={"data": [{"rendition_type": "pdf", "file_name": "a.pdf"}]}, download_status=500
+    )
+    client = ContentServerClient(settings, transport)  # type: ignore[arg-type]
+    with pytest.raises(UpstreamUnavailable):
+        client.download_rendition(3001, rendition_type="pdf", version_number=1, cache_dir="/tmp")
+
+
+class _RenditionTransport:
+    """A transport whose rendition download fails and whose listing is canned."""
+
+    def __init__(self, *, listing: dict[str, Any], download_status: int) -> None:
+        self.listing = listing
+        self.download_status = download_status
+        self.calls: list[tuple[str, str]] = []
+        self.metrics = type("M", (), {"requests": 0, "snapshot": staticmethod(lambda: {})})()
+
+    def get(self, path: str, **kwargs: Any) -> Any:
+        from content_server_mcp.transport import Response
+
+        self.calls.append(("GET", path))
+        return Response(
+            status=200,
+            headers={"content-type": "application/json"},
+            body=json.dumps(self.listing).encode(),
+            url=path,
+            elapsed_ms=1.0,
+        )
+
+    def get_stream(self, path: str, **kwargs: Any) -> Any:
+        from content_server_mcp.errors import UpstreamUnavailable
+
+        raise UpstreamUnavailable(
+            f"Content Server returned {self.download_status}: Unable to get node rendition",
+            details={"status": self.download_status},
+        )
