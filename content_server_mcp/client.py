@@ -359,7 +359,9 @@ class ContentServerClient:
         than inventing membership.
         """
         try:
-            response = self.transport.get(self.endpoints.auth, params=[("fields", self.node_fields)])
+            response = self.transport.get(
+                self.endpoints.auth, params=[("fields", self.node_fields)]
+            )
         except NotFound as exc:
             raise CapabilityUnsupported(
                 "whoami",

@@ -280,7 +280,11 @@ class Repository:
         ):
             text = re.sub(pattern, " ", text)
         text = re.sub(r"[{}()]", " ", text)
-        terms = [term for term in re.split(r"\s+", text.lower()) if term and term not in {"and", "or", "*"}]
+        terms = [
+            term
+            for term in re.split(r"\s+", text.lower())
+            if term and term not in {"and", "or", "*"}
+        ]
         results: list[SimNode] = []
         for node in candidates:
             if not self.can(user, node.id):
@@ -356,7 +360,9 @@ def _links() -> dict[str, Any]:
     return {"data": {"self": {"href": "", "method": "GET", "name": "self"}}}
 
 
-def _member_properties(repository: Repository, name: str, *, type_id: int, type_name: str) -> dict[str, Any]:
+def _member_properties(
+    repository: Repository, name: str, *, type_id: int, type_name: str
+) -> dict[str, Any]:
     return {
         "id": repository.member_id(name),
         "name": name,
@@ -612,9 +618,7 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
             self._json(
                 {
                     "data": {
-                        **_member_properties(
-                            server.repository, user, type_id=1, type_name="user"
-                        ),
+                        **_member_properties(server.repository, user, type_id=1, type_name="user"),
                         "display_name": user.title(),
                         "privilege_login": True,
                         "deleted": False,
@@ -708,11 +712,7 @@ def _make_handler(server: SimulatorServer) -> type[BaseHTTPRequestHandler]:
                 self._json(
                     {
                         "results": [
-                            {
-                                "data": node_payload(
-                                    node, repository, include_versions=want_versions
-                                )
-                            }
+                            {"data": node_payload(node, repository, include_versions=want_versions)}
                             for node in window
                         ],
                         "collection": {"paging": _paging(page, limit, len(kids))},

@@ -303,7 +303,11 @@ def test_permissions_parse_the_26_4_entry_shape() -> None:
             "data": {
                 "permissions": [
                     {"permissions": "see,see_contents", "right_id": 12, "type": "group"},
-                    {"permissions": "see, see_contents,edit_attributes", "right_id": 7, "type": "owner"},
+                    {
+                        "permissions": "see, see_contents,edit_attributes",
+                        "right_id": 7,
+                        "type": "owner",
+                    },
                     {"permissions": "see", "right_id": 99, "type": "public"},
                 ]
             }
