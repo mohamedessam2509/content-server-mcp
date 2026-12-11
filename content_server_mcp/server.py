@@ -107,7 +107,10 @@ def build_server(service: ConnectorService) -> MCPServer:
 
     @server.tool(
         name="cs_get_node",
-        description="Metadata for one node: name, type, owner, size, modified date, version count.",
+        description=(
+            "Metadata for one node: name, type, owner, size, mime type, modified date. "
+            "Size and mime type come from the latest version."
+        ),
     )
     def cs_get_node(node_id: int) -> dict[str, Any]:
         return _safe(service.get_node, node_id=node_id)
