@@ -30,6 +30,7 @@ from content_server_mcp.models import SearchPage
 from content_server_mcp.permissions import PermissionMirror
 from content_server_mcp.simulator import PASSWORD
 from content_server_mcp.simulator.seed import CONTRACTS, HR, POLICIES, ROOT
+from content_server_mcp.simulator.server import AclEntry, SimNode
 from content_server_mcp.transport import Response, Transport, check_redirect, origin_of
 
 pytestmark = pytest.mark.sim
@@ -155,6 +156,86 @@ def test_a_stale_group_snapshot_is_refreshed_or_denied(
     with pytest.raises(PermissionDenied) as excinfo:
         admin.get_node(3003)
     assert "group membership could not be refreshed" in str(excinfo.value)
+
+
+def test_a_removed_group_membership_loses_its_grant(
+    repository: Any, mirrored_service: Callable[..., Any]
+) -> None:
+    """A successful group refresh must be able to take a grant away.
+
+    The old refresh kept the previous groups whenever the new list was empty, so a
+    membership removed upstream kept authorizing every node that group could see.
+    Here the only thing that lets the identity read the node is its group.
+    """
+    repository.add_node(
+        SimNode(
+            id=9001,
+            name="Administrators only",
+            type=0,
+            subtype=0,
+            parent_id=ROOT,
+            container=False,
+            owner="carol",
+            acl=(AclEntry("Administrators", "group", ("see", "see_contents")),),
+        )
+    )
+    # The connector authenticates as admin and mirrors admin, so its group
+    # membership really is read upstream (a service account cannot ask for
+    # another user's groups).
+    admin = mirrored_service("admin")
+    admin.sync.run(mode="full")
+    assert admin.mirror.identity_source == "upstream"
+    assert admin.mirror.identity.groups == ("Administrators",)
+    assert admin.get_node(9001)["ok"] is True
+
+    repository.set_groups("admin", ())
+    admin.mirror._identity_resolved_at = admin.mirror._identity_resolved_at.replace(year=2020)
+    with pytest.raises(PermissionDenied):
+        admin.get_node(9001)
+    assert admin.mirror.identity.groups == ()
+
+
+def test_a_group_refresh_replaces_the_snapshot_instead_of_merging(
+    repository: Any, mirrored_service: Callable[..., Any]
+) -> None:
+    admin = mirrored_service("admin")
+    admin.sync.run(mode="full")
+    assert admin.mirror.identity.groups == ("Administrators",)
+    repository.set_groups("admin", ("Legal",))
+    admin.mirror._identity_resolved_at = admin.mirror._identity_resolved_at.replace(year=2020)
+    with pytest.raises(PermissionDenied):
+        admin.get_node(3003)
+    # Replaced, not merged and not preferred: the old group is gone.
+    assert admin.mirror.identity.groups == ("Legal",)
+
+
+def test_an_incomplete_group_snapshot_is_refused_and_keeps_the_timestamp(
+    mirrored_service: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A short group list looks exactly like a revocation, so it is not used."""
+    admin = mirrored_service("admin")
+    admin.sync.run(mode="full")
+    admin.mirror._identity_resolved_at = admin.mirror._identity_resolved_at.replace(year=2020)
+    before = admin.mirror._identity_resolved_at
+
+    def short_page() -> dict[str, Any]:
+        return {
+            "user": "admin",
+            "display_name": "Admin",
+            "groups": [],
+            "group_ids": [],
+            "groups_complete": False,
+            "groups_error": "protocol_error",
+            "id": 100,
+        }
+
+    monkeypatch.setattr(admin.client, "whoami", short_page)
+    with pytest.raises(PermissionDenied) as excinfo:
+        admin.get_node(3003)
+    assert "could not be refreshed" in str(excinfo.value)
+    assert "complete" in str(excinfo.value)
+    assert admin.mirror.identity.groups == ("Administrators",)
+    assert admin.mirror._identity_resolved_at == before
 
 
 # --- credentials and redirects ---------------------------------------------

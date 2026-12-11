@@ -71,8 +71,8 @@ class ConnectorService:
         identity = settings.identity
         identity_source = "configured"
         if settings.permission_mode == "mirror" and not identity.groups:
-            resolved = _resolve_groups(client, identity)
-            if resolved is not identity:
+            resolved, _problem = _resolve_groups(client, identity)
+            if resolved is not None and resolved != identity:
                 identity = resolved
                 # Read once from the upstream session, so it is a snapshot with an
                 # age: a group removed after this read keeps its grant until the
@@ -145,12 +145,15 @@ class ConnectorService:
         if not self.mirror.identity_stale():
             return
         current = self.mirror.identity
-        resolved = _resolve_groups(self.client, current)
-        if resolved is current:
+        resolved, problem = _resolve_groups(self.client, current, refresh=True)
+        if resolved is None:
             raise PermissionDenied(
                 "the mirrored identity's group membership could not be refreshed after "
-                f"{int(self.mirror.identity_age_seconds())}s; failing closed",
+                f"{int(self.mirror.identity_age_seconds())}s; failing closed ({problem})",
             )
+        # A complete snapshot is new data, so the age restarts with it. An
+        # incomplete or unreadable one never reaches here, which is what keeps a
+        # timestamp from being reset by a read that established nothing.
         self.mirror.update_identity(resolved)
 
     def _gate(self, node_id: int, *, require: str = SEE) -> None:
@@ -539,7 +542,9 @@ class ConnectorService:
         return latest.version_number
 
 
-def _resolve_groups(client: ContentServerClient, identity: Identity) -> Identity:
+def _resolve_groups(
+    client: ContentServerClient, identity: Identity, *, refresh: bool = False
+) -> tuple[Identity | None, str | None]:
     """Fill in the identity's member ids and groups, but only from a source about it.
 
     ``GET /api/v1/auth`` and ``GET /api/v2/members/memberof`` describe the
@@ -553,6 +558,22 @@ def _resolve_groups(client: ContentServerClient, identity: Identity) -> Identity
     The id matters as much as the name here. 26.4 ACL entries carry ``right_id``
     and no name, so without the id a mirrored identity matches no entry at all
     and every gate fails closed.
+
+    Two modes, and the difference is the whole point of a refresh:
+
+    * startup (``refresh=False``) *fills gaps*: an operator-configured group list
+      is authoritative and only the missing ids are read, because the operator owns
+      that list and the connector is not entitled to overrule it.
+    * refresh (``refresh=True``) *replaces* the snapshot with what upstream says,
+      including "no groups at all". Merging, or preferring the old list when the
+      new one is empty, is how a removed membership keeps its grant for ever - the
+      one thing a group snapshot refresh must not do. A snapshot that cannot be
+      shown to be complete is refused rather than used: a short list looks exactly
+      like a revocation and would revoke access the identity still has.
+
+    Returns ``(identity, None)`` on success and ``(None, reason)`` when nothing
+    could be established; the caller decides whether that means "keep the
+    configured identity" (startup) or "deny" (refresh).
     """
     try:
         me = client.whoami()
@@ -563,32 +584,66 @@ def _resolve_groups(client: ContentServerClient, identity: Identity) -> Identity
             identity.user,
             exc.code,
         )
-        return identity
+        return None, f"the upstream identity read failed ({exc.code})"
 
     authenticated = (me.get("user") or "").lower()
-    if authenticated and authenticated == (identity.user or "").lower():
-        groups = tuple(identity.groups) or tuple(me.get("groups") or ())
-        group_ids = tuple(identity.group_ids) or tuple(me.get("group_ids") or ())
-        logger.info(
-            "resolved identity %s: id=%s, %d groups (%d ids) from the upstream session",
+    if not authenticated or authenticated != (identity.user or "").lower():
+        logger.warning(
+            "the connector authenticates as %r but mirrors %r, and Content Server has no "
+            "cheap 'groups of another user' call; ACL entries will only match by name until "
+            "CSM_IDENTITY_ID and CSM_IDENTITY_GROUPS / CSM_IDENTITY_GROUP_IDS are set",
+            authenticated or "an unknown user",
             identity.user,
-            me.get("id"),
-            len(groups),
-            len(group_ids),
         )
-        return Identity(
+        return None, "the authenticated user is not the mirrored identity"
+
+    complete = bool(me.get("groups_complete", False))
+    upstream_groups = tuple(me.get("groups") or ())
+    upstream_ids = tuple(me.get("group_ids") or ())
+    if refresh:
+        if not complete:
+            reason = "GET /api/v2/members/memberof did not return a complete page set" + (
+                f" ({me.get('groups_error')})" if me.get("groups_error") else ""
+            )
+            logger.warning(
+                "refusing an incomplete group snapshot for %s: %s", identity.user, reason
+            )
+            return None, reason
+        logger.info(
+            "refreshed identity %s: %d groups (%d ids) replace the previous snapshot",
+            identity.user,
+            len(upstream_groups),
+            len(upstream_ids),
+        )
+        return (
+            Identity(
+                user=identity.user,
+                groups=upstream_groups,
+                display_name=me.get("display_name") or identity.display_name,
+                user_id=me.get("id") if me.get("id") is not None else identity.user_id,
+                group_ids=upstream_ids,
+                groups_complete=True,
+            ),
+            None,
+        )
+
+    groups = tuple(identity.groups) or upstream_groups
+    group_ids = tuple(identity.group_ids) or upstream_ids
+    logger.info(
+        "resolved identity %s: id=%s, %d groups (%d ids) from the upstream session",
+        identity.user,
+        me.get("id"),
+        len(groups),
+        len(group_ids),
+    )
+    return (
+        Identity(
             user=identity.user,
             groups=groups,
             display_name=identity.display_name or me.get("display_name"),
             user_id=identity.user_id if identity.user_id is not None else me.get("id"),
             group_ids=group_ids,
-        )
-
-    logger.warning(
-        "the connector authenticates as %r but mirrors %r, and Content Server has no "
-        "cheap 'groups of another user' call; ACL entries will only match by name until "
-        "CSM_IDENTITY_ID and CSM_IDENTITY_GROUPS / CSM_IDENTITY_GROUP_IDS are set",
-        authenticated or "an unknown user",
-        identity.user,
+            groups_complete=complete,
+        ),
+        None,
     )
-    return identity

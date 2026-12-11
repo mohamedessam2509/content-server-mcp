@@ -115,6 +115,29 @@ So:
 
 Set `CSM_IDENTITY_GROUPS=Legal,Records Managers` when mirroring another identity.
 
+### Refreshing that snapshot
+
+A group list read at startup is a snapshot, and a membership removed afterwards
+would keep its grant for as long as the snapshot is trusted. So an upstream-sourced
+list is trusted for `acl_max_age_seconds` (the same bound as an ACL) and then
+re-read, and the re-read follows three rules:
+
+* **It replaces the snapshot.** The new list is the identity's groups - including
+  an empty one. Merging, or keeping the old list when the new one is empty, is how
+  a revoked membership survives a refresh; `tests/test_hardening.py` removes a
+  membership and asserts the grant is gone.
+* **An incomplete snapshot is refused.** `GET /api/v2/members/memberof` publishes
+  no paging block, so a short page set is indistinguishable from a short list. A
+  list that cannot be shown to be complete is not applied: it looks exactly like a
+  revocation and would revoke access the identity still has. The gate denies and
+  says why.
+* **No data, no new timestamp.** The snapshot's age restarts only when a complete
+  snapshot arrived. A failed or partial read leaves the age where it was, so the
+  next call tries again instead of treating the failure as a fresh answer.
+
+A configured `CSM_IDENTITY_GROUPS` is never refreshed: the operator owns that list
+and the connector does not overrule it.
+
 ## Matching an entry: ids first, names second
 
 Content Server 26.4 answers `GET /v2/nodes/{id}/permissions` with entries like

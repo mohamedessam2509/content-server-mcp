@@ -141,6 +141,15 @@ class Repository:
         for group in groups:
             self.member_id(group)
 
+    def set_groups(self, user: str, groups: tuple[str, ...]) -> None:
+        """Replace a user's group membership, as an administrator would upstream."""
+        entry = self.users.get(user)
+        if entry is None:
+            return
+        self.users[user] = (entry[0], groups)
+        for group in groups:
+            self.member_id(group)
+
     def member_id(self, name: str) -> int:
         """The member id for a user or group, assigned on first use."""
         existing = self.member_ids.get(name)
