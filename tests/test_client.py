@@ -190,6 +190,7 @@ def test_search_sends_one_lql_clause_and_no_query_or_regions_field() -> None:
     assert form["where"] == "contract AND OTLocation:2002"
     assert "query" not in form
     assert "regions" not in form
+    assert "fields" not in form  # not a search body parameter in 26.4
     assert form["page"] == "2"
     assert int(form["limit"]) <= 100  # capped by max_search_limit
 

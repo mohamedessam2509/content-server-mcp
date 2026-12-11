@@ -464,11 +464,10 @@ class ContentServerClient:
         accepted and what 26.4 does not document.
         """
         limit = max(1, min(limit, self.settings.max_search_limit))
-        form: dict[str, str] = {
-            "page": str(page),
-            "limit": str(limit),
-            "fields": self.node_fields,
-        }
+        # Only documented body fields: page, limit, where, sort, select. `fields`
+        # is a *node* call parameter and is not part of the search contract, and
+        # the response carries `properties` either way.
+        form: dict[str, str] = {"page": str(page), "limit": str(limit)}
         clause = lql_where(query=query, where=where, parent_id=parent_id)
         if clause:
             form["where"] = clause
