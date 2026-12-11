@@ -180,6 +180,8 @@ documents all of them. The ones that change behaviour:
 | `CSM_SYNC_DELTA_WHERE` | `{OTModifyDate:(QLRANGE "{from_date} ~ {to_date}")}` | the delta window clause; override it once a live instance says what it accepts |
 | `CSM_SYNC_DELTA_OVERLAP_SECONDS` | `300` | overlap before the cursor so a pass never starts where the last one ended |
 | `CSM_SYNC_WRITER_LOCK_SECONDS` | `30` | how long a second sync writer waits for the database lock before `sync_busy` |
+| `CSM_ACL_REFRESH_COOLDOWN_SECONDS` / `CSM_ACL_REFRESH_BUDGET_PER_MINUTE` | `5` / `60` | after a failed ACL refresh, how long the gate keeps denying without asking again; and how many ACL refreshes per minute it will spend |
+| `CSM_ROOT_FAILURE_THRESHOLD` | `3` | consecutive failures before a sync root is reported as stalled (`sync --reconcile`) |
 | `CSM_RENDITION_MAX_BYTES` | 32 MiB | hard cap on a rendition download |
 | `CSM_RENDITION_MIME_ALLOWLIST` | pdf, png, jpeg, text | rendition types the connector will hand to an agent |
 

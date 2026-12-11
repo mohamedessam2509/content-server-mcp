@@ -235,3 +235,21 @@ log names nodes the caller may not see, so neither is readable without the gate.
 union, empty, stale). `tests/test_service.py` covers it end to end against the
 simulator, including the case that matters most: authenticating as `admin` while
 mirroring `carol` must not grant carol admin's groups.
+
+
+## Refreshing an ACL: one at a time, and not for free
+
+A stale ACL is re-read upstream before it authorizes anything. That is a request
+the caller can provoke, so it is bounded three ways:
+
+* **One in-flight refresh per node.** Concurrent reads of the same stale ACL wait
+  for the single read already running instead of each starting their own.
+* **A failure cooldown.** For `CSM_ACL_REFRESH_COOLDOWN_SECONDS` (default 5) after
+  a failed refresh the gate denies without asking again. It was failing closed
+  either way; this fails closed without spending a request per call.
+* **A refresh budget.** `CSM_ACL_REFRESH_BUDGET_PER_MINUTE` (default 60) caps
+  upstream ACL reads per minute across the process. Past it the gate denies and
+  says the budget is spent, rather than queueing more work against a server that is
+  evidently struggling.
+
+All three deny. None of them ever answers from a cached grant.

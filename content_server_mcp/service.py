@@ -14,6 +14,9 @@ agent that gets a raised exception in a tool result usually cannot.
 from __future__ import annotations
 
 import logging
+import threading
+import time
+from collections import deque
 from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urlsplit
@@ -49,6 +52,14 @@ class ConnectorService:
         self.sync = sync
         self.health = health
         self.mirror = mirror
+        # Refresh coalescing: one in-flight refresh per node, a short failure
+        # cooldown that keeps denying, and a budget so a caller cannot turn "this
+        # ACL is stale" into a refresh storm against Content Server.
+        self._refresh_guard = threading.Lock()
+        self._refresh_locks: dict[int, threading.Lock] = {}
+        self._refresh_failures: dict[int, tuple[float, str]] = {}
+        self._refresh_attempts: deque[float] = deque()
+        self._identity_lock = threading.Lock()
 
     # ---- construction -------------------------------------------------
 
@@ -117,22 +128,108 @@ class ConnectorService:
         age = acl_age_seconds(synced_at)
         if entries and age is not None and age <= self.mirror.acl_max_age_seconds:
             return entries, age
-        try:
-            fresh = self.client.get_permissions(node_id)
-        except ConnectorError as exc:
-            if entries:
+        return self._refresh_acl(node_id, entries)
+
+    def _refresh_acl(self, node_id: int, entries: Sequence[Any]) -> tuple[Sequence[Any], float]:
+        """Read one ACL upstream, coalescing concurrent callers.
+
+        Three limits, all of them about a caller's ability to spend the server's
+        capacity:
+
+        * **One in-flight refresh per node.** Ten concurrent reads of the same stale
+          node made ten upstream calls; now one does the work and the rest wait for
+          its answer.
+        * **A failure cooldown that keeps denying.** A failed refresh used to be
+          retried on every call, so an unreachable server got a request per read.
+          For ``CSM_ACL_REFRESH_COOLDOWN_SECONDS`` after a failure the gate denies
+          without asking again - it was failing closed either way, and this fails
+          closed cheaply.
+        * **A refresh budget.** A caller that names many distinct nodes can still
+          force one refresh per node; ``CSM_ACL_REFRESH_BUDGET_PER_MINUTE`` caps the
+          upstream reads per minute, after which the gate denies rather than queueing
+          more work.
+        """
+        lock = self._node_refresh_lock(node_id)
+        with lock:
+            # Another caller may have refreshed it while this one waited.
+            entries_now, synced_now = self.store.get_acl(node_id)
+            age_now = acl_age_seconds(synced_now)
+            if entries_now and age_now is not None and age_now <= self.mirror.acl_max_age_seconds:
+                return entries_now, age_now
+            cooling = self._cooldown_remaining(node_id)
+            if cooling is not None:
                 raise PermissionDenied(
-                    f"the mirrored ACL for node {node_id} is past its freshness bound and the "
-                    f"refresh failed ({exc.code}); failing closed rather than reusing an old grant",
+                    f"the mirrored ACL for node {node_id} is past its freshness bound and its "
+                    f"last refresh failed; failing closed for another {cooling:.1f}s instead of "
+                    "asking again",
+                    node_id=node_id,
+                )
+            if not self._spend_refresh_budget():
+                raise PermissionDenied(
+                    f"the ACL refresh budget of {self.settings.acl_refresh_budget_per_minute} "
+                    f"upstream reads per minute is spent, so node {node_id} cannot be "
+                    "re-authorized right now; failing closed",
+                    node_id=node_id,
+                )
+            try:
+                fresh = self.client.get_permissions(node_id)
+            except ConnectorError as exc:
+                self._record_refresh_failure(node_id, exc.code)
+                if entries:
+                    raise PermissionDenied(
+                        f"the mirrored ACL for node {node_id} is past its freshness bound and the "
+                        f"refresh failed ({exc.code}); failing closed rather than reusing an old "
+                        "grant",
+                        node_id=node_id,
+                    ) from exc
+                raise PermissionDenied(
+                    f"no mirrored ACL for node {node_id} and the upstream read failed "
+                    f"({exc.code}); failing closed",
                     node_id=node_id,
                 ) from exc
-            raise PermissionDenied(
-                f"no mirrored ACL for node {node_id} and the upstream read failed "
-                f"({exc.code}); failing closed",
-                node_id=node_id,
-            ) from exc
-        self.store.set_acl(node_id, fresh)
-        return fresh, 0.0
+            self._clear_refresh_failure(node_id)
+            self.store.set_acl(node_id, fresh)
+            return fresh, 0.0
+
+    def _node_refresh_lock(self, node_id: int) -> threading.Lock:
+        with self._refresh_guard:
+            lock = self._refresh_locks.get(node_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._refresh_locks[node_id] = lock
+            return lock
+
+    def _cooldown_remaining(self, node_id: int) -> float | None:
+        with self._refresh_guard:
+            failure = self._refresh_failures.get(node_id)
+        if failure is None:
+            return None
+        until, _code = failure
+        remaining = until - time.monotonic()
+        return remaining if remaining > 0 else None
+
+    def _record_refresh_failure(self, node_id: int, code: str) -> None:
+        with self._refresh_guard:
+            self._refresh_failures[node_id] = (
+                time.monotonic() + self.settings.acl_refresh_cooldown_seconds,
+                code,
+            )
+
+    def _clear_refresh_failure(self, node_id: int) -> None:
+        with self._refresh_guard:
+            self._refresh_failures.pop(node_id, None)
+
+    def _spend_refresh_budget(self) -> bool:
+        """Consume one unit of the per-minute refresh budget, or refuse."""
+        window = 60.0
+        now = time.monotonic()
+        with self._refresh_guard:
+            while self._refresh_attempts and now - self._refresh_attempts[0] > window:
+                self._refresh_attempts.popleft()
+            if len(self._refresh_attempts) >= self.settings.acl_refresh_budget_per_minute:
+                return False
+            self._refresh_attempts.append(now)
+            return True
 
     def _refresh_identity_if_stale(self) -> None:
         """Re-read group membership when the snapshot is old, or fail closed.
@@ -145,6 +242,13 @@ class ConnectorService:
         """
         if not self.mirror.identity_stale():
             return
+        with self._identity_lock:
+            if not self.mirror.identity_stale():
+                # Another caller refreshed the snapshot while this one waited.
+                return
+            self._refresh_identity_locked()
+
+    def _refresh_identity_locked(self) -> None:
         current = self.mirror.identity
         resolved, problem = _resolve_groups(self.client, current, refresh=True)
         if resolved is None:

@@ -207,6 +207,8 @@ class Settings:
     sync_delta_overlap_seconds: int = 300
     sync_writer_lock_seconds: int = 30
     root_failure_threshold: int = 3
+    acl_refresh_cooldown_seconds: int = 5
+    acl_refresh_budget_per_minute: int = 60
 
     rendition_cache_dir: str = ""
     rendition_max_bytes: int = 32 * 1024 * 1024
@@ -385,6 +387,16 @@ class Settings:
                 field_name="CSM_SYNC_DELTA_OVERLAP_SECONDS",
                 minimum=0,
             ),
+            acl_refresh_cooldown_seconds=_int(
+                get("ACL_REFRESH_COOLDOWN_SECONDS", "5") or "5",
+                field_name="CSM_ACL_REFRESH_COOLDOWN_SECONDS",
+                minimum=0,
+            ),
+            acl_refresh_budget_per_minute=_int(
+                get("ACL_REFRESH_BUDGET_PER_MINUTE", "60") or "60",
+                field_name="CSM_ACL_REFRESH_BUDGET_PER_MINUTE",
+                minimum=1,
+            ),
             root_failure_threshold=_int(
                 get("ROOT_FAILURE_THRESHOLD", "3") or "3",
                 field_name="CSM_ROOT_FAILURE_THRESHOLD",
@@ -510,6 +522,8 @@ class Settings:
             "sync_delta_overlap_seconds": self.sync_delta_overlap_seconds,
             "sync_writer_lock_seconds": self.sync_writer_lock_seconds,
             "root_failure_threshold": self.root_failure_threshold,
+            "acl_refresh_cooldown_seconds": self.acl_refresh_cooldown_seconds,
+            "acl_refresh_budget_per_minute": self.acl_refresh_budget_per_minute,
             "rendition_cache_dir": self.rendition_cache_dir,
             "rendition_max_bytes": self.rendition_max_bytes,
             "rendition_mime_allowlist": list(self.rendition_mime_allowlist),
