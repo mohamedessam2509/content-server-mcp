@@ -65,3 +65,61 @@ def test_a_resumed_delta_moves_the_cursor_to_the_window_it_finished(
     assert resumed.complete is True
     assert resumed.started_at != window_until
     assert service.store.get_state("search_cursor") == window_until
+
+
+# --- N07: a continuation claims only work that finished -------------------------
+
+
+def test_a_continuation_only_claims_roots_and_checks_that_finished(
+    sim: Any,
+    repository: Any,
+    make_settings: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Marking every configured root done let the next pass skip one that failed."""
+    from content_server_mcp.errors import UpstreamUnavailable
+    from content_server_mcp.service import ConnectorService
+
+    service = ConnectorService.from_settings(
+        make_settings(sim.base_url, CSM_SYNC_ROOTS="2003,2001")
+    )
+    try:
+        service.sync.run(mode="full")
+        repository.touch(2005)  # Drawings: a container under the 2003 root
+
+        real_search = service.client.search
+        real_children = service.client.list_children
+
+        def failing_search(**kwargs: Any) -> Any:
+            if kwargs.get("parent_id") == 2001:
+                raise UpstreamUnavailable("search failed")
+            return real_search(**kwargs)
+
+        def failing_children(node_id: int, **kwargs: Any) -> Any:
+            if node_id == 2005:
+                raise UpstreamUnavailable("child listing failed")
+            return real_children(node_id, **kwargs)
+
+        monkeypatch.setattr(service.client, "search", failing_search)
+        monkeypatch.setattr(service.client, "list_children", failing_children)
+        stats = service.sync.run(mode="incremental")
+        assert stats.complete is False
+
+        continuation = service.sync.continuation()
+        assert continuation is not None and continuation["kind"] == "delta"
+        # The root whose search failed is not done, and the deletion check that failed
+        # is still owed - both are what the next pass has to pick up.
+        assert continuation["roots_done"] == [2003]
+        assert 2001 not in continuation["roots_done"]
+        assert continuation["containers_pending"] == [2005]
+
+        # With the faults gone the next pass retries exactly those two and finishes
+        # the window, so the work was carried over rather than lost or repeated.
+        monkeypatch.setattr(service.client, "search", real_search)
+        monkeypatch.setattr(service.client, "list_children", real_children)
+        resumed = service.sync.run(mode="incremental")
+        assert resumed.complete is True
+        assert service.store.get_state("search_cursor") == continuation["window"]["until"]
+        assert service.sync.continuation() is None
+    finally:
+        service.close()

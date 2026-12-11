@@ -504,31 +504,57 @@ class SyncEngine:
         # Targeted deletion check: a container whose modify date moved may have
         # lost children. Only containers that appear in the delta are re-listed.
         remaining = sorted(touched_containers)
+        unresolved: set[int] = set()
         for position, container_id in enumerate(remaining):
             if _expired(deadline, self._monotonic):
                 stats.complete = False
                 stats.errors.append("deadline reached before the deletion check finished")
+                # Only roots whose search actually finished count as done, and every
+                # container this pass did not clear stays pending. The continuation is
+                # what the next pass resumes from, so it may not claim work that failed
+                # or never ran: marking a failed root done let the next pass skip it and
+                # report a success nobody established.
                 self._save_continuation(
                     {
                         "kind": "delta",
                         "window": {"since": since, "until": pass_start},
-                        "roots_done": sorted(roots_done | set(self.settings.sync_roots)),
-                        "containers_pending": remaining[position:],
+                        "roots_done": sorted(roots_done),
+                        "containers_pending": sorted(unresolved | set(remaining[position:])),
                     }
                 )
                 return
+            before_unverified = stats.unverified
             walk = self._walk_container(container_id, stats, deadline, apply=False)
             if not walk.complete:
                 stats.complete = False
                 stats.errors.append(
                     f"deletion check for container {container_id} was incomplete: {walk.reason}"
                 )
+                # A check that failed is still owed; dropping it off the pending list
+                # is how a later pass came to report success without it.
+                unresolved.add(container_id)
                 continue
             self._tombstone_missing(container_id, walk.seen, stats)
+            if stats.unverified > before_unverified:
+                # A child that could not be confirmed is work the next pass owes too.
+                unresolved.add(container_id)
 
         self._note_unverified_candidates(stats)
+        if unresolved:
+            # The search part of the window finished, so only the deletion checks are
+            # carried over: the next pass resumes them instead of re-reading the whole
+            # window or, worse, forgetting them.
+            self._save_continuation(
+                {
+                    "kind": "delta",
+                    "window": {"since": since, "until": pass_start},
+                    "roots_done": sorted(roots_done),
+                    "containers_pending": sorted(unresolved),
+                }
+            )
         stats.cursor = since
-        self.store.set_state("delta_newest_modified", newest or "")
+        if newest is not None:
+            self.store.set_state("delta_newest_modified", newest)
 
     # ---- full walk ----------------------------------------------------
 
