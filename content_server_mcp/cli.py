@@ -1,0 +1,179 @@
+"""Command line entry points.
+
+``serve`` is what an MCP client launches. The rest exist so the connector can be
+operated without an agent: run a sync from cron, ask for health in a monitoring
+probe (exit codes 0/1/2 for ok/degraded/down), or check a config before wiring
+it into a client.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from typing import Any
+
+from . import __version__
+from .config import Settings, load_settings
+from .errors import ConnectorError
+from .service import ConnectorService
+
+
+def _configure_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        stream=sys.stderr,
+    )
+
+
+def _settings(args: argparse.Namespace) -> Settings:
+    return load_settings(config_file=getattr(args, "config", None))
+
+
+def _emit(payload: Any) -> None:
+    print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    _configure_logging(settings.log_level)
+    from .server import build_server
+
+    service = ConnectorService.from_settings(settings)
+    server = build_server(service)
+    transport = args.transport
+    logging.getLogger(__name__).info(
+        "starting MCP server over %s against %s (permission mode: %s)",
+        transport,
+        settings.base_url,
+        settings.permission_mode,
+    )
+    try:
+        server.run(transport)
+    finally:
+        service.close()
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    _configure_logging(settings.log_level)
+    service = ConnectorService.from_settings(settings)
+    try:
+        result = service.sync_now(mode=args.mode, max_seconds=args.max_seconds)
+        _emit(result)
+        return 0 if result["pass"]["complete"] else 1
+    except ConnectorError as exc:
+        _emit({"ok": False, "error": exc.to_dict()})
+        return 2
+    finally:
+        service.close()
+
+
+def cmd_health(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    _configure_logging(settings.log_level)
+    service = ConnectorService.from_settings(settings)
+    try:
+        report = service.health_check(deep=args.deep)["health"]
+        _emit(report)
+        return int(report["exit_code"])
+    finally:
+        service.close()
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """Validate configuration and connectivity without serving anything."""
+    try:
+        settings = _settings(args)
+    except ConnectorError as exc:
+        _emit({"ok": False, "error": exc.to_dict()})
+        return 2
+    _configure_logging(settings.log_level)
+    report: dict[str, Any] = {"ok": True, "config": settings.redacted()}
+    service = ConnectorService.from_settings(settings)
+    try:
+        try:
+            report["upstream_identity"] = service.client.whoami()
+        except ConnectorError as exc:
+            report["ok"] = False
+            report["whoami_error"] = exc.to_dict()
+        report["sync"] = service.sync_status()["sync"]
+        report["health"] = service.health_check()["health"]["status"]
+    finally:
+        service.close()
+    _emit(report)
+    return 0 if report["ok"] else 1
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    _configure_logging(settings.log_level)
+    service = ConnectorService.from_settings(settings)
+    try:
+        if args.local:
+            result = service.local_search(args.query, limit=args.limit)
+        else:
+            result = service.search(query=args.query, parent_id=args.parent, limit=args.limit)
+        _emit(result)
+        return 0
+    except ConnectorError as exc:
+        _emit({"ok": False, "error": exc.to_dict()})
+        return 1
+    finally:
+        service.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="content-server-mcp",
+        description="Read-only MCP connector for OpenText Content Server",
+    )
+    parser.add_argument("--version", action="version", version=f"content-server-mcp {__version__}")
+    parser.add_argument("--config", help="Path to a TOML config file (environment wins)")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    serve = subparsers.add_parser("serve", help="Run the MCP server")
+    serve.add_argument(
+        "--transport",
+        choices=["stdio", "sse", "streamable-http"],
+        default="stdio",
+        help="MCP transport (stdio is what MCP clients launch)",
+    )
+    serve.set_defaults(func=cmd_serve)
+
+    sync = subparsers.add_parser("sync", help="Run one sync pass")
+    sync.add_argument("--mode", choices=["incremental", "full"], default="incremental")
+    sync.add_argument("--max-seconds", type=float, default=120.0)
+    sync.set_defaults(func=cmd_sync)
+
+    health = subparsers.add_parser("health", help="Print a health report; exit code 0/1/2")
+    health.add_argument("--deep", action="store_true", help="Add one extra upstream round trip")
+    health.set_defaults(func=cmd_health)
+
+    doctor = subparsers.add_parser("doctor", help="Validate config and connectivity")
+    doctor.set_defaults(func=cmd_doctor)
+
+    search = subparsers.add_parser("search", help="Search upstream or the mirror")
+    search.add_argument("query")
+    search.add_argument("--parent", type=int, default=None, help="Limit to a container node id")
+    search.add_argument("--limit", type=int, default=10)
+    search.add_argument(
+        "--local", action="store_true", help="Search the mirror instead of upstream"
+    )
+    search.set_defaults(func=cmd_search)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    func: Any = args.func
+    return int(func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

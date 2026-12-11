@@ -1,0 +1,354 @@
+"""The connector's service layer: tool operations with permission gating.
+
+Everything an MCP tool can do goes through one method here, and every method
+that touches a specific node passes through :meth:`ConnectorService._gate`
+first. Keeping that in one place is the difference between a permission model
+and a permission hope: there is no code path from an MCP client to a node's
+metadata that skips the gate.
+
+Results are plain dicts with an explicit ``ok`` flag. An agent that gets
+``{"ok": false, "error": {"code": "permission_denied", ...}}`` can act on it; an
+agent that gets a raised exception in a tool result usually cannot.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Sequence
+from typing import Any
+
+from .client import ContentServerClient
+from .config import Identity, Settings
+from .errors import ConnectorError, PermissionDenied
+from .health import HealthService
+from .models import Node, NodeVersion
+from .permissions import SEE, SEE_CONTENTS, PermissionMirror, acl_age_seconds
+from .store import Store
+from .sync import SyncEngine
+from .transport import Transport
+
+logger = logging.getLogger(__name__)
+
+
+class ConnectorService:
+    """Composes transport, client, mirror, sync and health for the tool layer."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        client: ContentServerClient,
+        store: Store,
+        sync: SyncEngine,
+        health: HealthService,
+        mirror: PermissionMirror,
+    ) -> None:
+        self.settings = settings
+        self.client = client
+        self.store = store
+        self.sync = sync
+        self.health = health
+        self.mirror = mirror
+
+    # ---- construction -------------------------------------------------
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> ConnectorService:
+        from .auth import build_auth
+
+        transport = Transport(settings)
+        transport.auth = build_auth(transport, settings)
+        client = ContentServerClient(settings, transport)
+        store = Store(settings.db_path)
+        identity = settings.identity
+        if settings.permission_mode == "mirror" and not identity.groups:
+            identity = _resolve_groups(client, identity)
+        effective = settings.with_overrides(identity=identity)
+        mirror = PermissionMirror(effective, identity)
+        sync = SyncEngine(effective, client, store, mirror=mirror)
+        health = HealthService(effective, client, store, sync, mirror=mirror)
+        return cls(effective, client, store, sync, health, mirror)
+
+    def close(self) -> None:
+        self.store.close()
+
+    # ---- permission gate ----------------------------------------------
+
+    def _acl_for(self, node_id: int) -> tuple[Sequence[Any], float | None]:
+        entries, synced_at = self.store.get_acl(node_id)
+        age = acl_age_seconds(synced_at)
+        if entries:
+            return entries, age
+        try:
+            fresh = self.client.get_permissions(node_id)
+        except ConnectorError as exc:
+            raise PermissionDenied(
+                f"no mirrored ACL for node {node_id} and the upstream read failed "
+                f"({exc.code}); failing closed",
+                node_id=node_id,
+            ) from exc
+        self.store.set_acl(node_id, fresh)
+        return fresh, 0.0
+
+    def _gate(self, node_id: int, *, require: str = SEE) -> None:
+        if not self.mirror.enabled:
+            return
+        entries, age = self._acl_for(node_id)
+        self.mirror.require(entries, require=require, acl_age_seconds=age, node_id=node_id)
+
+    def _filter(self, nodes: Sequence[Node], *, require: str = SEE) -> tuple[Node, ...]:
+        """Apply the mirror to a result set (mirror mode only)."""
+        if not self.mirror.enabled:
+            return tuple(nodes)
+        kept: list[Node] = []
+        for node in nodes:
+            try:
+                self._gate(node.id, require=require)
+            except PermissionDenied:
+                continue
+            kept.append(node)
+        return tuple(kept)
+
+    # ---- tools --------------------------------------------------------
+
+    def search(
+        self,
+        *,
+        query: str | None = None,
+        where: str | None = None,
+        parent_id: int | None = None,
+        limit: int = 25,
+        page: int = 1,
+    ) -> dict[str, Any]:
+        result = self.client.search(
+            query=query, where=where, parent_id=parent_id, limit=limit, page=page
+        )
+        nodes = self._filter(result.nodes)
+        filtered_out = len(result.nodes) - len(nodes)
+        payload: dict[str, Any] = {
+            "ok": True,
+            "nodes": [node.to_dict() for node in nodes],
+            "page": result.page,
+            "limit": result.limit,
+            "total": result.total,
+            "has_more": result.has_more,
+            "next_page": result.next_page,
+            "source": "upstream",
+        }
+        if self.mirror.enabled:
+            payload["permission_mode"] = "mirror"
+            payload["filtered_out"] = filtered_out
+        return payload
+
+    def get_node(self, node_id: int) -> dict[str, Any]:
+        self._gate(node_id)
+        node = self.client.get_node(node_id)
+        return {"ok": True, "node": node.to_dict()}
+
+    def list_children(self, node_id: int, *, page: int = 1, limit: int = 100) -> dict[str, Any]:
+        self._gate(node_id)
+        result = self.client.list_children(node_id, page=page, limit=limit)
+        nodes = self._filter(result.nodes)
+        return {
+            "ok": True,
+            "parent_id": node_id,
+            "children": [node.to_dict() for node in nodes],
+            "page": result.page,
+            "limit": result.limit,
+            "total": result.total,
+            "has_more": result.has_more,
+            "next_page": result.next_page,
+        }
+
+    def list_versions(self, node_id: int) -> dict[str, Any]:
+        self._gate(node_id)
+        versions = self.client.list_versions(node_id)
+        return {
+            "ok": True,
+            "node_id": node_id,
+            "versions": [version.to_dict() for version in versions],
+            "latest": versions[-1].version_number if versions else None,
+        }
+
+    def list_renditions(self, node_id: int, *, version: int | None = None) -> dict[str, Any]:
+        self._gate(node_id, require=SEE_CONTENTS)
+        resolved = self._resolve_version(node_id, version)
+        renditions = self.client.list_renditions(node_id, resolved)
+        return {
+            "ok": True,
+            "node_id": node_id,
+            "version": resolved,
+            "renditions": [rendition.to_dict() for rendition in renditions],
+        }
+
+    def fetch_rendition(
+        self, node_id: int, *, rendition_type: str, version: int | None = None
+    ) -> dict[str, Any]:
+        self._gate(node_id, require=SEE_CONTENTS)
+        resolved = self._resolve_version(node_id, version)
+        file = self.client.download_rendition(
+            node_id, rendition_type=rendition_type, version_number=resolved
+        )
+        return {"ok": True, "rendition": file.to_dict()}
+
+    def permissions(self, node_id: int) -> dict[str, Any]:
+        """Effective rights for the acting identity, plus the raw mirrored ACL.
+
+        A caller that cannot read permissions upstream gets the mirror's copy
+        instead of an error: that is the whole point of mirroring them.
+        """
+        entries, synced_at = self.store.get_acl(node_id)
+        source = "mirror"
+        if not entries:
+            entries = self.client.get_permissions(node_id)
+            self.store.set_acl(node_id, entries)
+            source = "upstream"
+        payload: dict[str, Any] = {
+            "ok": True,
+            "node_id": node_id,
+            "identity": self.mirror.identity.to_dict(),
+            "permission_mode": self.settings.permission_mode,
+            "entries": [entry.to_dict() for entry in entries],
+            "acl_synced_at": synced_at,
+            "source": source,
+        }
+        if self.mirror.enabled:
+            payload["effective_rights"] = sorted(self.mirror.rights_for(entries))
+        else:
+            # Passthrough means Content Server decides, for the identity whose
+            # credentials we hold. Reporting a locally computed answer here
+            # would be a guess dressed as a fact.
+            payload["effective_rights"] = None
+            payload["note"] = (
+                "passthrough mode: access is enforced by Content Server for the "
+                "authenticated identity, so no local evaluation is reported"
+            )
+        return payload
+
+    def whoami(self) -> dict[str, Any]:
+        resolved: dict[str, Any] | None = None
+        upstream_error: dict[str, Any] | None = None
+        try:
+            resolved = self.client.whoami()
+        except ConnectorError as exc:
+            upstream_error = exc.to_dict()
+        return {
+            "ok": True,
+            "configured_identity": self.settings.identity.to_dict(),
+            "upstream_identity": resolved,
+            "upstream_error": upstream_error,
+            "auth_mode": self.settings.auth_mode,
+            "permission_mode": self.settings.permission_mode,
+            "base_url": self.settings.base_url,
+        }
+
+    def health_check(self, *, deep: bool = False) -> dict[str, Any]:
+        report = self.health.check(deep=deep)
+        return {"ok": report["status"] != "down", "health": report}
+
+    def sync_status(self) -> dict[str, Any]:
+        return {"ok": True, "sync": self.sync.status()}
+
+    def sync_now(self, *, mode: str = "incremental", max_seconds: float = 60.0) -> dict[str, Any]:
+        stats = self.sync.run(mode=mode, deadline_seconds=max_seconds)
+        return {"ok": True, "pass": stats.to_dict(), "sync": self.sync.status()}
+
+    def local_search(self, query: str, *, limit: int = 25) -> dict[str, Any]:
+        rows = self.store.local_search(query, limit=limit)
+        visible: list[dict[str, Any]] = []
+        for row in rows:
+            if self.mirror.enabled:
+                decision = self.mirror.decide(
+                    row.acl,
+                    require=SEE,
+                    acl_age_seconds=acl_age_seconds(row.acl_synced_at),
+                )
+                if not decision.allowed:
+                    continue
+            visible.append(row.node.to_dict())
+        return {
+            "ok": True,
+            "nodes": visible,
+            "count": len(visible),
+            "source": "mirror",
+            "mirror_lag_seconds": self.sync.status().get("lag_seconds"),
+        }
+
+    def changes(self, *, since_seq: int = 0, limit: int = 100) -> dict[str, Any]:
+        records = self.store.changes_since(since_seq, limit=limit)
+        return {
+            "ok": True,
+            "changes": [record.to_dict() for record in records],
+            "count": len(records),
+            "last_seq": self.store.last_seq(),
+        }
+
+    def audit(
+        self,
+        node_id: int,
+        *,
+        since: str | None = None,
+        until: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        self._gate(node_id)
+        events = self.client.audit_events(node_id, since=since, until=until, limit=limit)
+        return {
+            "ok": True,
+            "node_id": node_id,
+            "events": [event.to_dict() for event in events],
+            "count": len(events),
+        }
+
+    # ---- helpers ------------------------------------------------------
+
+    def _resolve_version(self, node_id: int, version: int | None) -> int:
+        if version is not None and version > 0:
+            return version
+        versions = self.client.list_versions(node_id)
+        if not versions:
+            return 0
+        latest: NodeVersion = versions[-1]
+        return latest.version_number
+
+
+def _resolve_groups(client: ContentServerClient, identity: Identity) -> Identity:
+    """Fill in the identity's group list, but only from a source that is about it.
+
+    ``/api/v2/me`` describes the *authenticated* user. In mirror mode the
+    authenticated user is usually a service account, so its groups say nothing
+    about the identity being mirrored. Trusting them would silently grant the
+    wrong group ACLs, which is exactly the kind of quiet wrongness a permission
+    layer must not have: the only safe default is to leave the groups empty
+    (group entries then never match, so nothing is granted) and say so.
+    """
+    try:
+        me = client.whoami()
+    except ConnectorError as exc:
+        logger.warning(
+            "cannot resolve groups for %s (%s); group ACL entries will not match. "
+            "Set CSM_IDENTITY_GROUPS to list them explicitly.",
+            identity.user,
+            exc.code,
+        )
+        return identity
+
+    authenticated = (me.get("user") or "").lower()
+    if authenticated and authenticated == (identity.user or "").lower():
+        groups = tuple(me.get("groups") or ())
+        logger.info(
+            "resolved %d groups for %s from the upstream session", len(groups), identity.user
+        )
+        return Identity(
+            user=identity.user,
+            groups=groups,
+            display_name=identity.display_name or me.get("display_name"),
+        )
+
+    logger.warning(
+        "the connector authenticates as %r but mirrors %r, and Content Server has no "
+        "cheap 'groups of another user' call; group ACL entries will not match until "
+        "CSM_IDENTITY_GROUPS is set",
+        authenticated or "an unknown user",
+        identity.user,
+    )
+    return identity

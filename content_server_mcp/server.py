@@ -1,0 +1,250 @@
+"""The MCP server: tool and resource surface over :class:`ConnectorService`.
+
+Design notes that matter to a client author:
+
+* **Every tool returns a dict with ``ok``.** A failure is
+  ``{"ok": false, "error": {"code": ..., "message": ..., "hint": ..., "retryable": ...}}``
+  rather than a protocol error, so an agent can decide whether to retry, ask the
+  user, or report a permission problem - three very different next steps that
+  would otherwise all look like "the tool failed".
+* **Read-only.** There is no upload, move, delete or permission-write tool.
+  Adding one would mean an agent can change a records repository, which needs a
+  different authority model than this connector has.
+* **Search has two doors.** ``cs_search`` asks Content Server live;
+  ``cs_local_search`` asks the mirror and is fast but only as fresh as the last
+  sync. Every local answer carries ``mirror_lag_seconds`` so an agent can say how
+  stale it might be.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Callable
+from typing import Any
+
+from mcp.server.mcpserver import MCPServer
+
+from . import __version__
+from .errors import ConnectorError
+from .service import ConnectorService
+
+logger = logging.getLogger(__name__)
+
+INSTRUCTIONS = """\
+Read-only access to an OpenText Content Server repository.
+
+Typical flow: cs_search (or cs_local_search for a fast, possibly stale answer),
+then cs_get_node for metadata, cs_list_versions for history and
+cs_fetch_rendition for a readable PDF of a document.
+
+Access is enforced upstream and, when the connector runs in mirror mode, also
+locally. A node the acting identity may not see comes back as permission_denied
+with none of its metadata; in a search it is silently left out, and the count of
+what was filtered is reported as filtered_out.
+
+Check cs_health before reporting "nothing found": a degraded or down connector
+cannot be trusted to answer that question.
+"""
+
+
+def _safe(call: Callable[..., dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+    try:
+        return call(**kwargs)
+    except ConnectorError as exc:
+        logger.info("tool call failed: %s: %s", exc.code, exc.message)
+        return {"ok": False, "error": exc.to_dict()}
+
+
+def build_server(service: ConnectorService) -> MCPServer:
+    server: MCPServer = MCPServer(
+        name="content-server",
+        title="OpenText Content Server",
+        version=__version__,
+        instructions=INSTRUCTIONS,
+    )
+
+    # ---- search -------------------------------------------------------
+
+    @server.tool(
+        name="cs_search",
+        description=(
+            "Search Content Server live. Use `query` for full text and/or `where` for "
+            "Content Server search syntax, for example {OTName:contract*} or "
+            "{OTModifiedDate:2026-01-01..}. Narrow to a folder with `parent_id`. "
+            "Results are already filtered to what the acting identity may see."
+        ),
+    )
+    def cs_search(
+        query: str | None = None,
+        where: str | None = None,
+        parent_id: int | None = None,
+        limit: int = 25,
+        page: int = 1,
+    ) -> dict[str, Any]:
+        return _safe(
+            service.search, query=query, where=where, parent_id=parent_id, limit=limit, page=page
+        )
+
+    @server.tool(
+        name="cs_local_search",
+        description=(
+            "Search the local metadata mirror. Much faster than cs_search and works when "
+            "Content Server is unreachable, but only as fresh as the last sync: the answer "
+            "includes mirror_lag_seconds."
+        ),
+    )
+    def cs_local_search(query: str, limit: int = 25) -> dict[str, Any]:
+        return _safe(service.local_search, query=query, limit=limit)
+
+    # ---- nodes --------------------------------------------------------
+
+    @server.tool(
+        name="cs_get_node",
+        description="Metadata for one node: name, type, owner, size, modified date, version count.",
+    )
+    def cs_get_node(node_id: int) -> dict[str, Any]:
+        return _safe(service.get_node, node_id=node_id)
+
+    @server.tool(
+        name="cs_list_children",
+        description="List the children of a folder or other container, one page at a time.",
+    )
+    def cs_list_children(node_id: int, page: int = 1, limit: int = 100) -> dict[str, Any]:
+        return _safe(service.list_children, node_id=node_id, page=page, limit=limit)
+
+    @server.tool(
+        name="cs_list_versions",
+        description="Version history of a document, oldest first, with the latest version number.",
+    )
+    def cs_list_versions(node_id: int) -> dict[str, Any]:
+        return _safe(service.list_versions, node_id=node_id)
+
+    @server.tool(
+        name="cs_list_renditions",
+        description=(
+            "Renditions available for a document version (pdf, thumb, ...). "
+            "Omit `version` for the latest."
+        ),
+    )
+    def cs_list_renditions(node_id: int, version: int | None = None) -> dict[str, Any]:
+        return _safe(service.list_renditions, node_id=node_id, version=version)
+
+    @server.tool(
+        name="cs_fetch_rendition",
+        description=(
+            "Download one rendition to the connector's cache and return the file path, "
+            "mime type, size and sha256. Subject to the configured byte limit and mime "
+            "allowlist. Omit `version` for the latest."
+        ),
+    )
+    def cs_fetch_rendition(
+        node_id: int, rendition_type: str, version: int | None = None
+    ) -> dict[str, Any]:
+        return _safe(
+            service.fetch_rendition, node_id=node_id, rendition_type=rendition_type, version=version
+        )
+
+    @server.tool(
+        name="cs_permissions",
+        description=(
+            "Effective rights of the acting identity on a node, plus the ACL entries the "
+            "connector holds. Use it to explain why something is or is not visible."
+        ),
+    )
+    def cs_permissions(node_id: int) -> dict[str, Any]:
+        return _safe(service.permissions, node_id=node_id)
+
+    @server.tool(
+        name="cs_audit",
+        description=(
+            "Audit trail for one node (adds, version adds, updates, deletes) between two "
+            "ISO timestamps. Requires auditing to be enabled on the server."
+        ),
+    )
+    def cs_audit(
+        node_id: int,
+        since: str | None = None,
+        until: str | None = None,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        return _safe(service.audit, node_id=node_id, since=since, until=until, limit=limit)
+
+    # ---- connector state ----------------------------------------------
+
+    @server.tool(
+        name="cs_whoami",
+        description="Which identity and permission mode the connector is acting with.",
+    )
+    def cs_whoami() -> dict[str, Any]:
+        return _safe(service.whoami)
+
+    @server.tool(
+        name="cs_health",
+        description=(
+            "Connector health: upstream reachability, authentication, mirror lag, mirror "
+            "content and upstream error rate. `status` is ok, degraded or down. Call this "
+            "before telling anyone that the repository has nothing on a topic."
+        ),
+    )
+    def cs_health(deep: bool = False) -> dict[str, Any]:
+        return _safe(service.health_check, deep=deep)
+
+    @server.tool(
+        name="cs_sync_status",
+        description="Mirror freshness: node counts, cursor age, lag, last pass and last error.",
+    )
+    def cs_sync_status() -> dict[str, Any]:
+        return _safe(service.sync_status)
+
+    @server.tool(
+        name="cs_sync_now",
+        description=(
+            "Run one sync pass now (mode incremental or full, bounded by max_seconds). "
+            "Incremental is cheap and does not delete; full walks the tree and propagates "
+            "deletions when the walk completes."
+        ),
+    )
+    def cs_sync_now(mode: str = "incremental", max_seconds: float = 60.0) -> dict[str, Any]:
+        return _safe(service.sync_now, mode=mode, max_seconds=max_seconds)
+
+    @server.tool(
+        name="cs_changes",
+        description=(
+            "Mirror change log since a sequence number: added, updated and deleted nodes. "
+            "Poll with the last_seq from the previous answer."
+        ),
+    )
+    def cs_changes(since_seq: int = 0, limit: int = 100) -> dict[str, Any]:
+        return _safe(service.changes, since_seq=since_seq, limit=limit)
+
+    # ---- resources ----------------------------------------------------
+
+    @server.resource(
+        "cs://health",
+        name="connector health",
+        description="The same report cs_health returns, as a readable resource.",
+        mime_type="application/json",
+    )
+    def health_resource() -> str:
+        return json.dumps(service.health_check()["health"], indent=2, sort_keys=True)
+
+    @server.resource(
+        "cs://sync/state",
+        name="mirror sync state",
+        description="Mirror counts, cursor and lag.",
+        mime_type="application/json",
+    )
+    def sync_resource() -> str:
+        return json.dumps(service.sync_status()["sync"], indent=2, sort_keys=True)
+
+    @server.resource(
+        "cs://identity",
+        name="acting identity",
+        description="Which identity the connector acts with and how permissions are enforced.",
+        mime_type="application/json",
+    )
+    def identity_resource() -> str:
+        return json.dumps(service.whoami(), indent=2, sort_keys=True)
+
+    return server
