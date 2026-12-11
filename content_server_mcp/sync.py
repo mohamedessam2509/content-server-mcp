@@ -490,16 +490,21 @@ class SyncEngine:
 
             if root_failed:
                 continue
-            roots_done.add(root)
-            self._clear_root_failure(root)
             if reported_total is not None and received + skipped_rows < reported_total:
                 # The server said how many rows the window holds and the walk saw
-                # fewer. That is a short or filtered answer, not a complete one.
+                # fewer. That is a short or filtered answer, not a complete one, and
+                # the root is therefore not done: registering it as done first is how
+                # a root that returned less than it reported came to look complete,
+                # and a later pass then skipped it and reported a success nobody had
+                # established. Its recorded failure stays too, for the same reason.
                 stats.complete = False
                 stats.errors.append(
                     f"delta of root {root} returned {received + skipped_rows} of the "
                     f"{reported_total} rows the server reported"
                 )
+                continue
+            roots_done.add(root)
+            self._clear_root_failure(root)
 
         # Targeted deletion check: a container whose modify date moved may have
         # lost children. Only containers that appear in the delta are re-listed.

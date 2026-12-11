@@ -1,0 +1,94 @@
+"""Round five: the two new high findings and the two residuals from the fourth pass.
+
+Each test pins one defect: a delta root registered complete before the total it
+reported was checked, a resumed full walk losing the start watermark the cursor
+belongs to, a version parser that dropped malformed records before the
+completeness check could see them, and a local search with no way to continue past
+a scan-budget stop.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import importlib
+from datetime import datetime, timedelta
+from typing import Any
+
+import pytest
+
+sync_module = importlib.import_module("content_server_mcp.sync")
+
+pytestmark = pytest.mark.sim
+
+
+def _shifting_clock(monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
+    """A ``utc_now`` that can be pushed forward, so two passes cannot share a stamp."""
+    offset: dict[str, float] = {"seconds": 0.0}
+    real = sync_module.utc_now
+
+    def shifted() -> str:
+        moment = datetime.fromisoformat(real()) + timedelta(seconds=offset["seconds"])
+        return moment.isoformat(timespec="seconds")
+
+    monkeypatch.setattr(sync_module, "utc_now", shifted)
+    return offset
+
+
+# --- N10: a root is done only once the total it reported has been checked ------
+
+
+def test_a_root_that_returned_fewer_rows_than_it_reported_is_not_done(
+    sim: Any, repository: Any, make_settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Registering completion first made a short answer look like a finished root."""
+    from content_server_mcp.errors import UpstreamUnavailable
+    from content_server_mcp.service import ConnectorService
+
+    service = ConnectorService.from_settings(make_settings(sim.base_url, CSM_SYNC_ROOTS="2000"))
+    try:
+        service.sync.run(mode="full")
+        repository.touch(2005)  # a container, so the deletion check has work to carry
+        # A root that has failed before: clearing that record is the other half of
+        # "this root is done", so it must wait for the same validation.
+        service.sync._record_root_failure(2000, "an earlier pass failed on this root")
+
+        real_search = service.client.search
+        real_children = service.client.list_children
+
+        def short_search(**kwargs: Any) -> Any:
+            page = real_search(**kwargs)
+            # The server says the window holds more rows than the page it just sent.
+            return dataclasses.replace(page, total=len(page.nodes) + 3, has_more=False)
+
+        def broken_children(node_id: int, **kwargs: Any) -> Any:
+            raise UpstreamUnavailable("child listing failed")
+
+        monkeypatch.setattr(service.client, "search", short_search)
+        monkeypatch.setattr(service.client, "list_children", broken_children)
+
+        stats = service.sync.run(mode="incremental")
+        assert stats.complete is False
+        assert any(
+            "returned" in error and "of the" in error and "rows the server reported" in error
+            for error in stats.errors
+        ), stats.errors
+
+        continuation = service.sync.continuation()
+        assert continuation is not None and continuation["kind"] == "delta"
+        assert continuation["roots_done"] == [], (
+            "a root that returned fewer rows than it reported was registered complete"
+        )
+        assert "2000" in service.sync.root_failures(), (
+            "the root's failure was cleared for a root whose count never validated"
+        )
+
+        # With the answer whole again the next pass re-searches that root rather than
+        # skipping it, and only then does the window finish.
+        monkeypatch.setattr(service.client, "search", real_search)
+        monkeypatch.setattr(service.client, "list_children", real_children)
+        resumed = service.sync.run(mode="incremental")
+        assert resumed.complete is True
+        assert service.sync.continuation() is None
+        assert "2000" not in service.sync.root_failures()
+    finally:
+        service.close()
