@@ -161,3 +161,38 @@ def test_permission_unknown_names_nothing_it_could_not_authorize(
     assert "cannot be presented as a complete answer" in local.value.message
     assert not any(character.isdigit() for character in local.value.message)
     assert "3003" in caplog.text
+
+
+# --- N09: an incomplete version history is not a healthy deep read -------------
+
+
+def test_deep_health_is_degraded_when_the_version_history_is_incomplete(
+    service: Any,
+) -> None:
+    """The probe reported ok, and the caller report dropped the qualification."""
+    from content_server_mcp.models import NodeVersion, VersionHistory
+
+    service.sync.run(mode="full")
+    reason = "page 2 of 3 came back empty, so the listing contradicts its own paging"
+    service.client.list_versions = lambda node_id: VersionHistory(  # type: ignore[method-assign]
+        versions=(NodeVersion(node_id=node_id, version_number=1),),
+        complete=False,
+        reason=reason,
+    )
+
+    caller = service.health_check(deep=True)
+    assert caller["ok"] is False
+    failing = [check["name"] for check in caller["health"]["checks"] if check["status"] != "ok"]
+    assert failing == ["deep_read"]
+    detail = next(
+        check["detail"] for check in caller["health"]["checks"] if check["name"] == "deep_read"
+    )
+    assert "incomplete" in detail
+    assert "newest version is not established" in detail
+    assert reason not in detail, "the caller gets the qualification, not the internal reason"
+
+    operator = service.health_check(deep=True, operator=True)["health"]
+    deep = next(check for check in operator["checks"] if check["name"] == "deep_read")
+    assert deep["status"] == "degraded"
+    assert deep["data"]["complete"] is False
+    assert reason in deep["detail"], "the operator keeps the reason"

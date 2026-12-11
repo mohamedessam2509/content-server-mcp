@@ -396,14 +396,25 @@ class HealthService:
                 detail=f"version listing failed: {exc.code}: {exc.message}",
             )
         versions = history.versions
+        if not history.complete:
+            # The deep read exists to prove the server does real work. A listing that
+            # cannot see the end of the history is a partial answer - the newest version
+            # is not established - so the probe did not get what it came for and must not
+            # report the connector healthy on the strength of it.
+            return Check(
+                name="deep_read",
+                status=DEGRADED,
+                detail=(
+                    f"version listing returned {len(versions)} entries but the history is "
+                    "incomplete" + (f": {history.reason}" if history.reason else "")
+                ),
+                data={"version_count": len(versions), "complete": False},
+            )
         return Check(
             name="deep_read",
             status=OK,
-            detail=(
-                f"version listing returned {len(versions)} entries"
-                + ("" if history.complete else " (partial listing)")
-            ),
-            data={"version_count": len(versions), "complete": history.complete},
+            detail=f"version listing returned {len(versions)} entries",
+            data={"version_count": len(versions), "complete": True},
         )
 
 
@@ -482,6 +493,11 @@ def _caller_detail(check: dict[str, Any]) -> str:
             return "upstream error rate is normal"
         return "upstream requests are failing; answers may be missing"
     if name == "deep_read":
+        if data.get("complete") is False:
+            return (
+                "a version listing succeeded but the version history is incomplete, so the "
+                "newest version is not established"
+            )
         if status == OK:
             return "a version listing succeeded"
         return f"version listing failed ({check['detail'].split(':')[0].strip()})"
