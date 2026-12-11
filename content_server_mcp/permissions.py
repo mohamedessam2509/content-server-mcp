@@ -1,0 +1,210 @@
+"""Permission mirroring.
+
+The problem this solves: an MCP client holds **one** credential, but Content
+Server holds per-object ACLs for **many** identities. Two honest answers exist,
+and the connector supports both instead of pretending there is one:
+
+``passthrough`` (default)
+    The connector acts as the user whose credentials it holds. Content Server
+    enforces every ACL on every call. The connector adds no policy of its own -
+    it cannot leak what the upstream identity cannot read - and it never caches
+    content beyond metadata the same identity could fetch again.
+
+``mirror``
+    The connector acts with one service credential and enforces the ACLs of a
+    *named* identity locally, so a single MCP server can serve an agent that must
+    see what "alice" sees. This is the mode that makes a shared connector usable,
+    and it is the mode that can be wrong: the local mirror is only as fresh as
+    the last sync, so this module is fail-closed and re-verifies before it lets
+    content through.
+
+Rules this module enforces, in order:
+
+1. No identity, no mirror. ``Settings.validate`` refuses to start mirror mode
+   without ``CSM_IDENTITY_USER``; this module raises ``IdentityUnresolved`` if it
+   is somehow bypassed.
+2. Absence of an ACL entry is a **deny**, never an allow.
+3. ``see`` is required to know a node exists; ``see_contents`` is required to
+   read a rendition. Those are Content Server's own two-level visibility rule.
+4. When an ACL is stale (older than the configured freshness bound) the entry is
+   treated as unknown and denied. A stale mirror must fail closed, not open.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+
+from .config import Identity, Settings
+from .errors import IdentityUnresolved, PermissionDenied
+from .models import Node, PermissionEntry
+
+logger = logging.getLogger(__name__)
+
+SEE = "see"
+SEE_CONTENTS = "see_contents"
+EDIT_ATTRIBUTES = "edit_attributes"
+EDIT_PERMISSIONS = "edit_permissions"
+
+# Content Server grants "public" access to anonymous users; a mirror must treat
+# it as a real entry rather than ignoring it, or public folders disappear.
+PUBLIC_KINDS = {"public", "everyone", "anonymous", "public_access"}
+
+
+@dataclass(frozen=True)
+class Decision:
+    allowed: bool
+    reason: str
+    matched: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {"allowed": self.allowed, "reason": self.reason, "matched": list(self.matched)}
+
+
+class PermissionMirror:
+    """Evaluates mirrored ACLs for one identity."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        identity: Identity,
+        *,
+        acl_max_age_seconds: int = 3600,
+        extra_public_rights: Sequence[str] = (SEE,),
+    ) -> None:
+        self.settings = settings
+        self.identity = identity
+        self.acl_max_age_seconds = acl_max_age_seconds
+        self.extra_public_rights = tuple(extra_public_rights)
+        if settings.permission_mode == "mirror" and not identity.user:
+            raise IdentityUnresolved(
+                "mirror mode needs a resolved identity; set CSM_IDENTITY_USER before starting"
+            )
+
+    # ---- identity -----------------------------------------------------
+
+    @property
+    def enabled(self) -> bool:
+        return self.settings.permission_mode == "mirror"
+
+    def subjects(self) -> tuple[str, ...]:
+        """The names an ACL entry can match for this identity."""
+        if not self.identity.user:
+            return ()
+        names = [self.identity.user.lower()]
+        names.extend(group.lower() for group in self.identity.groups)
+        return tuple(dict.fromkeys(names))
+
+    # ---- evaluation ---------------------------------------------------
+
+    def rights_for(self, entries: Iterable[PermissionEntry]) -> frozenset[str]:
+        """Union of every right granted to this identity, its groups, or public."""
+        subjects = set(self.subjects())
+        rights: set[str] = set()
+        for entry in entries:
+            kind = entry.kind.lower()
+            name = entry.name.lower()
+            if kind in PUBLIC_KINDS or name in PUBLIC_KINDS:
+                rights.update(right.lower() for right in entry.rights)
+                continue
+            if kind == "group":
+                if name in subjects:
+                    rights.update(right.lower() for right in entry.rights)
+                continue
+            if name in subjects:
+                rights.update(right.lower() for right in entry.rights)
+        return frozenset(rights)
+
+    def decide(
+        self,
+        entries: Iterable[PermissionEntry],
+        *,
+        require: str = SEE,
+        acl_age_seconds: float | None = None,
+    ) -> Decision:
+        """Decide whether this identity may exercise ``require`` on a node."""
+        if not self.enabled:
+            return Decision(allowed=True, reason="passthrough mode: upstream enforces access")
+        if not self.identity.user:
+            raise IdentityUnresolved("mirror mode has no identity")
+
+        if acl_age_seconds is not None and acl_age_seconds > self.acl_max_age_seconds:
+            return Decision(
+                allowed=False,
+                reason=(
+                    f"mirrored ACL is {int(acl_age_seconds)}s old, above the "
+                    f"{self.acl_max_age_seconds}s freshness bound; failing closed"
+                ),
+            )
+
+        entries = tuple(entries)
+        if not entries:
+            return Decision(
+                allowed=False,
+                reason="no ACL entries are mirrored for this node; treating as deny",
+            )
+        rights = self.rights_for(entries)
+        if require not in rights:
+            return Decision(
+                allowed=False,
+                reason=f"identity {self.identity.user} does not hold '{require}'",
+                matched=tuple(sorted(rights)),
+            )
+        return Decision(
+            allowed=True, reason=f"identity holds '{require}'", matched=tuple(sorted(rights))
+        )
+
+    def require(
+        self,
+        entries: Iterable[PermissionEntry],
+        *,
+        require: str = SEE,
+        acl_age_seconds: float | None = None,
+        node_id: int | None = None,
+    ) -> None:
+        """Raise :class:`PermissionDenied` unless the identity may proceed."""
+        decision = self.decide(entries, require=require, acl_age_seconds=acl_age_seconds)
+        if not decision.allowed:
+            raise PermissionDenied(
+                f"connector policy denied {require}: {decision.reason}", node_id=node_id
+            )
+
+    def filter_nodes(
+        self,
+        nodes: Iterable[tuple[Node, Sequence[PermissionEntry], float | None]],
+        *,
+        require: str = SEE,
+    ) -> tuple[Node, ...]:
+        """Drop nodes this identity may not see.
+
+        Used on mirror-mode search results: the upstream search runs as the
+        service identity (which can see everything), so the result set must be
+        filtered locally *before* an agent ever sees it.
+        """
+        if not self.enabled:
+            return tuple(node for node, _, _ in nodes)
+        kept: list[Node] = []
+        for node, entries, age in nodes:
+            decision = self.decide(entries, require=require, acl_age_seconds=age)
+            if decision.allowed:
+                kept.append(node)
+            else:
+                logger.debug("filtered node %s: %s", node.id, decision.reason)
+        return tuple(kept)
+
+
+def acl_age_seconds(synced_at: str | None, *, now: datetime | None = None) -> float | None:
+    """Seconds since an ACL was mirrored, or ``None`` when unknown."""
+    if not synced_at:
+        return None
+    moment = now or datetime.now(timezone.utc)
+    try:
+        stamp = datetime.fromisoformat(synced_at.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    delta: timedelta = moment - stamp
+    return max(0.0, delta.total_seconds())

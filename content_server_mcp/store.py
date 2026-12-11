@@ -1,0 +1,508 @@
+"""SQLite mirror: nodes, mirrored ACLs, a change log, and sync state.
+
+Why a mirror at all, when Content Server is the source of truth? Three reasons,
+all of them about an agent's experience rather than convenience:
+
+* **Cheap paging.** ``cs_local_search`` answers over metadata in milliseconds,
+  so an agent can ask "what do we have about X" without a 4-second upstream
+  search on a slow CS instance.
+* **A change log.** ``cs_changes`` lets a client poll "what changed since seq
+  1024" instead of re-reading a tree.
+* **Deletion memory.** Content Server has no cheap "what disappeared" answer in
+  search, so the mirror keeps tombstones.
+
+The mirror is metadata plus ACLs only. It never stores document bodies. Every
+row keeps the ACL it was synced with and when, so the permission layer can fail
+closed on a stale ACL instead of trusting an old copy.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .models import ChangeRecord, Node, PermissionEntry
+
+logger = logging.getLogger(__name__)
+
+SCHEMA_VERSION = 1
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS nodes (
+    id            INTEGER PRIMARY KEY,
+    name          TEXT NOT NULL,
+    type          INTEGER NOT NULL DEFAULT 0,
+    subtype       INTEGER NOT NULL DEFAULT 0,
+    parent_id     INTEGER,
+    mime_type     TEXT,
+    size          INTEGER,
+    modified_at   TEXT,
+    created_at    TEXT,
+    owner         TEXT,
+    description   TEXT,
+    version_count INTEGER,
+    container     INTEGER NOT NULL DEFAULT 0,
+    deleted       INTEGER NOT NULL DEFAULT 0,
+    deleted_at    TEXT,
+    acl_json      TEXT,
+    acl_synced_at TEXT,
+    synced_at     TEXT NOT NULL,
+    source        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS nodes_parent ON nodes(parent_id);
+CREATE INDEX IF NOT EXISTS nodes_modified ON nodes(modified_at);
+CREATE INDEX IF NOT EXISTS nodes_deleted ON nodes(deleted);
+
+CREATE TABLE IF NOT EXISTS changes (
+    seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id INTEGER NOT NULL,
+    kind    TEXT NOT NULL,
+    at      TEXT NOT NULL,
+    source  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS changes_at ON changes(at);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_passes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode        TEXT NOT NULL,
+    strategy    TEXT NOT NULL,
+    started_at  TEXT NOT NULL,
+    finished_at TEXT,
+    scanned     INTEGER NOT NULL DEFAULT 0,
+    added       INTEGER NOT NULL DEFAULT 0,
+    updated     INTEGER NOT NULL DEFAULT 0,
+    deleted     INTEGER NOT NULL DEFAULT 0,
+    pages       INTEGER NOT NULL DEFAULT 0,
+    complete    INTEGER NOT NULL DEFAULT 0,
+    errors      TEXT NOT NULL DEFAULT '[]',
+    cursor      TEXT
+);
+"""
+
+_FTS_SCHEMA = """
+CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
+    name, description, owner,
+    content='nodes', content_rowid='id', tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS nodes_ai AFTER INSERT ON nodes BEGIN
+    INSERT INTO nodes_fts(rowid, name, description, owner)
+    VALUES (new.id, new.name, coalesce(new.description, ''), coalesce(new.owner, ''));
+END;
+CREATE TRIGGER IF NOT EXISTS nodes_ad AFTER DELETE ON nodes BEGIN
+    INSERT INTO nodes_fts(nodes_fts, rowid, name, description, owner)
+    VALUES ('delete', old.id, old.name, coalesce(old.description, ''), coalesce(old.owner, ''));
+END;
+CREATE TRIGGER IF NOT EXISTS nodes_au AFTER UPDATE ON nodes BEGIN
+    INSERT INTO nodes_fts(nodes_fts, rowid, name, description, owner)
+    VALUES ('delete', old.id, old.name, coalesce(old.description, ''), coalesce(old.owner, ''));
+    INSERT INTO nodes_fts(rowid, name, description, owner)
+    VALUES (new.id, new.name, coalesce(new.description, ''), coalesce(new.owner, ''));
+END;
+"""
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+@dataclass(frozen=True)
+class NodeRow:
+    node: Node
+    deleted: bool
+    acl: tuple[PermissionEntry, ...]
+    acl_synced_at: str | None
+    synced_at: str
+
+
+class Store:
+    """SQLite-backed metadata mirror."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        if path != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.executescript(_SCHEMA)
+        self.fts_available = self._enable_fts()
+        self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    def _enable_fts(self) -> bool:
+        try:
+            self._conn.executescript(_FTS_SCHEMA)
+            return True
+        except sqlite3.OperationalError as exc:  # pragma: no cover - build dependent
+            logger.warning("SQLite FTS5 is unavailable (%s); local search falls back to LIKE", exc)
+            return False
+
+    def close(self) -> None:
+        self._conn.close()
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        else:
+            self._conn.execute("COMMIT")
+
+    # ---- nodes --------------------------------------------------------
+
+    def upsert_node(
+        self,
+        node: Node,
+        *,
+        source: str,
+        acl: Sequence[PermissionEntry] | None = None,
+        acl_synced_at: str | None = None,
+    ) -> str:
+        """Insert or update a node. Returns ``added``, ``updated`` or ``unchanged``."""
+        now = utc_now()
+        existing = self._conn.execute(
+            "SELECT name, parent_id, mime_type, size, modified_at, owner, description, "
+            "container, deleted, acl_json FROM nodes WHERE id=?",
+            (node.id,),
+        ).fetchone()
+        acl_json = json.dumps([entry.to_dict() for entry in acl]) if acl is not None else None
+        if existing is None:
+            with self.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO nodes (id, name, type, subtype, parent_id, mime_type, size, "
+                    "modified_at, created_at, owner, description, version_count, container, "
+                    "deleted, acl_json, acl_synced_at, synced_at, source) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?)",
+                    (
+                        node.id,
+                        node.name,
+                        node.type,
+                        node.subtype,
+                        node.parent_id,
+                        node.mime_type,
+                        node.size,
+                        node.modified_at,
+                        node.created_at,
+                        node.owner,
+                        node.description,
+                        node.version_count,
+                        1 if node.container else 0,
+                        acl_json,
+                        acl_synced_at or (now if acl is not None else None),
+                        now,
+                        source,
+                    ),
+                )
+                self._append_change(conn, node.id, "added", now, source)
+            return "added"
+
+        changed = (
+            existing["name"] != node.name
+            or existing["parent_id"] != node.parent_id
+            or existing["mime_type"] != node.mime_type
+            or existing["size"] != node.size
+            or existing["modified_at"] != node.modified_at
+            or existing["owner"] != node.owner
+            or existing["description"] != node.description
+            or bool(existing["container"]) != bool(node.container)
+            or bool(existing["deleted"])
+            or (acl_json is not None and existing["acl_json"] != acl_json)
+        )
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE nodes SET name=?, type=?, subtype=?, parent_id=?, mime_type=?, size=?, "
+                "modified_at=?, created_at=?, owner=?, description=?, version_count=?, "
+                "container=?, deleted=0, deleted_at=NULL, "
+                "acl_json=coalesce(?, acl_json), "
+                "acl_synced_at=CASE WHEN ? IS NOT NULL THEN ? ELSE acl_synced_at END, "
+                "synced_at=?, source=? WHERE id=?",
+                (
+                    node.name,
+                    node.type,
+                    node.subtype,
+                    node.parent_id,
+                    node.mime_type,
+                    node.size,
+                    node.modified_at,
+                    node.created_at,
+                    node.owner,
+                    node.description,
+                    node.version_count,
+                    1 if node.container else 0,
+                    acl_json,
+                    acl_json,
+                    acl_synced_at or now,
+                    now,
+                    source,
+                    node.id,
+                ),
+            )
+            if changed:
+                self._append_change(conn, node.id, "updated", now, source)
+        return "updated" if changed else "unchanged"
+
+    def mark_deleted(self, node_id: int, *, source: str) -> bool:
+        """Tombstone a node. Returns True when this call changed the row."""
+        row = self._conn.execute("SELECT deleted FROM nodes WHERE id=?", (node_id,)).fetchone()
+        if row is None or row["deleted"]:
+            return False
+        now = utc_now()
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE nodes SET deleted=1, deleted_at=?, synced_at=?, source=? WHERE id=?",
+                (now, now, source, node_id),
+            )
+            self._append_change(conn, node_id, "deleted", now, source)
+        return True
+
+    def get_node(self, node_id: int, *, include_deleted: bool = False) -> NodeRow | None:
+        query = "SELECT * FROM nodes WHERE id=?"
+        if not include_deleted:
+            query += " AND deleted=0"
+        row = self._conn.execute(query, (node_id,)).fetchone()
+        return _row_to_node_row(row) if row is not None else None
+
+    def get_acl(self, node_id: int) -> tuple[tuple[PermissionEntry, ...], str | None]:
+        row = self._conn.execute(
+            "SELECT acl_json, acl_synced_at FROM nodes WHERE id=?", (node_id,)
+        ).fetchone()
+        if row is None:
+            return (), None
+        return _parse_acl(row["acl_json"]), row["acl_synced_at"]
+
+    def set_acl(
+        self, node_id: int, acl: Sequence[PermissionEntry], *, synced_at: str | None = None
+    ) -> None:
+        now = synced_at or utc_now()
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE nodes SET acl_json=?, acl_synced_at=? WHERE id=?",
+                (json.dumps([entry.to_dict() for entry in acl]), now, node_id),
+            )
+
+    def children_ids(self, parent_id: int) -> tuple[int, ...]:
+        rows = self._conn.execute(
+            "SELECT id FROM nodes WHERE parent_id=? AND deleted=0 ORDER BY name", (parent_id,)
+        ).fetchall()
+        return tuple(row["id"] for row in rows)
+
+    def live_node_ids(self) -> tuple[int, ...]:
+        rows = self._conn.execute("SELECT id FROM nodes WHERE deleted=0").fetchall()
+        return tuple(row["id"] for row in rows)
+
+    def counts(self) -> dict[str, int]:
+        row = self._conn.execute(
+            "SELECT count(*) AS total, sum(deleted) AS deleted, sum(container) AS containers "
+            "FROM nodes"
+        ).fetchone()
+        total = row["total"] or 0
+        deleted = row["deleted"] or 0
+        return {
+            "nodes": total,
+            "live": total - deleted,
+            "deleted": deleted,
+            "containers": row["containers"] or 0,
+        }
+
+    def local_search(
+        self, query: str, *, limit: int = 25, include_deleted: bool = False
+    ) -> tuple[NodeRow, ...]:
+        """Search mirrored metadata. FTS5 when available, LIKE as a fallback."""
+        limit = max(1, min(limit, 200))
+        deleted_clause = "" if include_deleted else " AND n.deleted=0"
+        if not query.strip():
+            # An empty query means "everything mirrored", which is what an agent
+            # asking "what do we have" is actually asking.
+            rows = self._conn.execute(
+                f"SELECT n.* FROM nodes n WHERE 1=1{deleted_clause} ORDER BY n.name LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return tuple(_row_to_node_row(row) for row in rows)
+        if self.fts_available:
+            try:
+                rows = self._conn.execute(
+                    "SELECT n.* FROM nodes_fts f JOIN nodes n ON n.id=f.rowid "
+                    f"WHERE nodes_fts MATCH ?{deleted_clause} "
+                    "ORDER BY bm25(nodes_fts) LIMIT ?",
+                    (_fts_query(query), limit),
+                ).fetchall()
+                return tuple(_row_to_node_row(row) for row in rows)
+            except sqlite3.OperationalError:
+                logger.debug("FTS query failed for %r, falling back to LIKE", query)
+        pattern = f"%{query}%"
+        rows = self._conn.execute(
+            "SELECT n.* FROM nodes n WHERE (n.name LIKE ? OR n.description LIKE ? "
+            f"OR n.owner LIKE ?){deleted_clause} ORDER BY n.name LIMIT ?",
+            (pattern, pattern, pattern, limit),
+        ).fetchall()
+        return tuple(_row_to_node_row(row) for row in rows)
+
+    # ---- change log ---------------------------------------------------
+
+    def _append_change(
+        self, conn: sqlite3.Connection, node_id: int, kind: str, at: str, source: str
+    ) -> int:
+        cursor = conn.execute(
+            "INSERT INTO changes (node_id, kind, at, source) VALUES (?,?,?,?)",
+            (node_id, kind, at, source),
+        )
+        return int(cursor.lastrowid or 0)
+
+    def append_change(self, node_id: int, kind: str, *, source: str) -> int:
+        return self._append_change(self._conn, node_id, kind, utc_now(), source)
+
+    def changes_since(self, seq: int, *, limit: int = 100) -> tuple[ChangeRecord, ...]:
+        rows = self._conn.execute(
+            "SELECT seq, node_id, kind, at, source FROM changes WHERE seq > ? ORDER BY seq LIMIT ?",
+            (seq, max(1, min(limit, 1000))),
+        ).fetchall()
+        return tuple(
+            ChangeRecord(
+                seq=row["seq"],
+                node_id=row["node_id"],
+                kind=row["kind"],
+                at=row["at"],
+                source=row["source"],
+            )
+            for row in rows
+        )
+
+    def last_seq(self) -> int:
+        row = self._conn.execute("SELECT coalesce(max(seq), 0) AS seq FROM changes").fetchone()
+        return int(row["seq"])
+
+    # ---- sync state ---------------------------------------------------
+
+    def set_state(self, key: str, value: str) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO sync_state (key, value) VALUES (?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+
+    def get_state(self, key: str, default: str | None = None) -> str | None:
+        row = self._conn.execute("SELECT value FROM sync_state WHERE key=?", (key,)).fetchone()
+        return row["value"] if row is not None else default
+
+    def record_pass(self, stats: dict[str, Any]) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO sync_passes (mode, strategy, started_at, finished_at, scanned, "
+                "added, updated, deleted, pages, complete, errors, cursor) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    stats.get("mode", "incremental"),
+                    stats.get("strategy", "search"),
+                    stats.get("started_at"),
+                    stats.get("finished_at"),
+                    stats.get("scanned", 0),
+                    stats.get("added", 0),
+                    stats.get("updated", 0),
+                    stats.get("deleted", 0),
+                    stats.get("pages", 0),
+                    1 if stats.get("complete") else 0,
+                    json.dumps(stats.get("errors", [])),
+                    stats.get("cursor"),
+                ),
+            )
+
+    def last_passes(self, limit: int = 5) -> tuple[dict[str, Any], ...]:
+        rows = self._conn.execute(
+            "SELECT * FROM sync_passes ORDER BY id DESC LIMIT ?", (max(1, limit),)
+        ).fetchall()
+        return tuple(
+            {
+                "mode": row["mode"],
+                "strategy": row["strategy"],
+                "started_at": row["started_at"],
+                "finished_at": row["finished_at"],
+                "scanned": row["scanned"],
+                "added": row["added"],
+                "updated": row["updated"],
+                "deleted": row["deleted"],
+                "pages": row["pages"],
+                "complete": bool(row["complete"]),
+                "errors": json.loads(row["errors"] or "[]"),
+                "cursor": row["cursor"],
+            }
+            for row in rows
+        )
+
+
+def _row_to_node_row(row: sqlite3.Row) -> NodeRow:
+    node = Node(
+        id=row["id"],
+        name=row["name"],
+        type=row["type"],
+        subtype=row["subtype"],
+        parent_id=row["parent_id"],
+        mime_type=row["mime_type"],
+        size=row["size"],
+        modified_at=row["modified_at"],
+        created_at=row["created_at"],
+        owner=row["owner"],
+        description=row["description"],
+        version_count=row["version_count"],
+        container=bool(row["container"]),
+    )
+    return NodeRow(
+        node=node,
+        deleted=bool(row["deleted"]),
+        acl=_parse_acl(row["acl_json"]),
+        acl_synced_at=row["acl_synced_at"],
+        synced_at=row["synced_at"],
+    )
+
+
+def _parse_acl(raw: str | None) -> tuple[PermissionEntry, ...]:
+    if not raw:
+        return ()
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:  # pragma: no cover - defensive
+        return ()
+    entries: list[PermissionEntry] = []
+    for item in payload if isinstance(payload, list) else []:
+        if not isinstance(item, dict):
+            continue
+        entries.append(
+            PermissionEntry(
+                name=str(item.get("name", "")),
+                kind=str(item.get("kind", "user")),
+                rights=tuple(str(right) for right in item.get("rights", [])),
+            )
+        )
+    return tuple(entries)
+
+
+def _fts_query(raw: str) -> str:
+    """Turn user text into a safe FTS5 query.
+
+    FTS5 treats ``-``, ``:``, ``*`` and friends as syntax; a node name like
+    ``ACME-2024: contract`` must not raise. Tokens are quoted and OR-joined so a
+    partial match still returns something useful.
+    """
+    tokens = [
+        token for token in "".join(ch if ch.isalnum() else " " for ch in raw).split() if token
+    ]
+    if not tokens:
+        return '""'
+    return " OR ".join(f'"{token}"*' for token in tokens)
