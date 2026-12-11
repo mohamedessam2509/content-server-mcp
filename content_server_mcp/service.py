@@ -54,9 +54,18 @@ class ConnectorService:
     @classmethod
     def from_settings(cls, settings: Settings) -> ConnectorService:
         from .auth import build_auth
+        from .caller import CallerTicketAuth
 
         transport = Transport(settings)
-        transport.auth = build_auth(transport, settings)
+        # Per-caller identity replaces the process credential outright rather than
+        # sitting in front of it: every upstream call then carries the caller's own
+        # ticket, and a request that supplied none is refused instead of falling
+        # back to the process account.
+        transport.auth = (
+            CallerTicketAuth(settings)
+            if settings.per_caller_identity
+            else build_auth(transport, settings)
+        )
         client = ContentServerClient(settings, transport)
         store = Store(settings.db_path)
         identity = settings.identity

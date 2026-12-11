@@ -167,6 +167,8 @@ documents all of them. The ones that change behaviour:
 | --- | --- | --- |
 | `CSM_BASE_URL` | - | Content Server URL **before** `/api`, e.g. `https://host/otcs/cs.exe` |
 | `CSM_AUTH_MODE` | `ticket` | `ticket`, `basic`, `bearer` (OTDS OAuth2 or static), `otds_ticket` |
+| `CSM_PER_CALLER_IDENTITY` | `false` | opt in to using each request's own Content Server ticket instead of one process identity - [docs/per-caller-identity.md](docs/per-caller-identity.md) |
+| `CSM_TICKET_HEADER` | `OTCSTicket` | header a caller's ticket arrives in, in per-caller mode |
 | `CSM_PERMISSION_MODE` | `passthrough` | `passthrough` or `mirror` - see below |
 | `CSM_IDENTITY_USER` / `CSM_IDENTITY_GROUPS` | - | whose ACLs to enforce in mirror mode |
 | `CSM_SYNC_ROOTS` | `2000` | container node ids to mirror |
@@ -486,21 +488,27 @@ them.
    backend would be worse than shipping one that works.
 8. **Sync is single-writer.** One pass at a time per process; a second pass gets
    `sync_busy` rather than corrupting the cursor.
-9. **One process identity, no per-caller binding.** The server authenticates to
-   Content Server with one credential and, in mirror mode, evaluates the ACLs of
-   one named identity. There is no caller authentication on the MCP surface and no
-   caller-to-Content-Server binding anywhere in the request path: every session it
-   accepts is that same identity. That is the right trust model for stdio, where
-   the client that launched the process is the only caller. It is not a trust
-   model for a shared listener, so **the connector refuses to serve HTTP on a
-   non-loopback address** unless `--allow-shared` is passed, and it logs a warning
-   naming the shared identity whenever HTTP is used at all. What a deployer must
-   do: keep it to one trusted caller (private stdio, or loopback HTTP for one local
-   operator). If several people or agents must share it, put authenticated
-   per-principal isolation in front of it - a separate process and credential per
-   principal is the simplest such isolation - and only then pass `--allow-shared`.
-   Do not treat `--allow-shared` as making the connector multi-tenant: it does
-   not.
+9. **One process identity by default; per-caller identity is an opt-in.** Out of
+   the box the server authenticates to Content Server with one credential and, in
+   mirror mode, evaluates the ACLs of one named identity: every session it accepts
+   is that same identity. That is the right trust model for stdio, where the
+   client that launched the process is the only caller. It is not a trust model for
+   a shared listener, so **the connector refuses to serve HTTP on a non-loopback
+   address** unless `--allow-shared` is passed, and it logs a warning naming the
+   shared identity whenever HTTP is used at all. With
+   `CSM_PER_CALLER_IDENTITY=true` each request instead carries the caller's own
+   Content Server ticket in the `OTCSTicket` header, every upstream call for that
+   request uses it, a request without one is refused with
+   `caller_identity_required`, and a shared HTTP binding is allowed because there
+   is no shared identity left to hand out - [docs/per-caller-identity.md](docs/per-caller-identity.md).
+   It is not multi-tenancy by itself: the header has to be set by something the
+   connector trusts, the mirror is still one shared snapshot, and TLS, header
+   stripping and rate limiting stay the deployment's job. What a deployer must do:
+   for one trusted caller use private stdio or loopback HTTP; for several, either
+   turn on per-caller identity behind a gateway that authenticates the caller, or
+   run a separate process and credential per principal. `--allow-shared` on its own
+   still means "I isolated this myself": it does not make the connector
+   multi-tenant.
 10. **The local mirror cannot guarantee current access.** `cs_local_search`,
     `cs_changes` and the mirrored ACLs describe the repository as of the last sync,
     not as it is now. A document the mirror shows may have been deleted, moved out

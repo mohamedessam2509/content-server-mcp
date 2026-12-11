@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 from typing import Any
 
@@ -50,7 +51,9 @@ SHARED_HTTP_REFUSAL = (
 )
 
 
-def http_exposure_problem(transport: str, host: str, *, allow_shared: bool) -> str | None:
+def http_exposure_problem(
+    transport: str, host: str, *, allow_shared: bool, per_caller_identity: bool = False
+) -> str | None:
     """Why this HTTP binding must be refused, or ``None`` when it may serve.
 
     stdio is a private channel between one client and one process, which is the
@@ -58,9 +61,13 @@ def http_exposure_problem(transport: str, host: str, *, allow_shared: bool) -> s
     hosts can reach hands the same process identity to every caller, and there is
     no caller-to-Content-Server binding anywhere in the request path. So HTTP is
     allowed on loopback (one local caller, one operator) and refused elsewhere
-    unless the operator says they have isolated it themselves.
+    unless the operator says they have isolated it themselves - or unless
+    per-caller identity is on, in which case each request carries the caller's own
+    Content Server ticket and there is no shared identity left to hand out.
     """
     if transport == "stdio":
+        return None
+    if per_caller_identity:
         return None
     if allow_shared:
         return None
@@ -69,14 +76,32 @@ def http_exposure_problem(transport: str, host: str, *, allow_shared: bool) -> s
     return SHARED_HTTP_REFUSAL.format(host=host)
 
 
+def per_caller_from_env() -> bool:
+    """The per-caller opt-in, read without validating the rest of the config.
+
+    The binding guard has to run before config validation: refusing a shared
+    listener is a decision about the binding, and an operator who got that wrong
+    should hear about it whether or not the rest of their environment is complete.
+    """
+    raw = (os.environ.get("CSM_PER_CALLER_IDENTITY") or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     problem = http_exposure_problem(
-        args.transport, args.host, allow_shared=getattr(args, "allow_shared", False)
+        args.transport,
+        args.host,
+        allow_shared=getattr(args, "allow_shared", False),
+        per_caller_identity=per_caller_from_env(),
     )
     if problem is not None:
         print(problem, file=sys.stderr)
         return 2
-    settings = _settings(args)
+    try:
+        settings = _settings(args)
+    except ConnectorError as exc:
+        _emit({"ok": False, "error": exc.to_dict()})
+        return 2
     _configure_logging(settings.log_level)
     from .server import build_server
 
@@ -85,16 +110,25 @@ def cmd_serve(args: argparse.Namespace) -> int:
     transport = args.transport
     logger = logging.getLogger(__name__)
     logger.info(
-        "starting MCP server over %s against %s (permission mode: %s)",
+        "starting MCP server over %s against %s (permission mode: %s, identity: %s)",
         transport,
         settings.base_url,
         settings.permission_mode,
+        "per-caller" if settings.per_caller_identity else "process",
     )
-    if transport != "stdio":
+    if transport != "stdio" and settings.per_caller_identity:
+        logger.warning(
+            "MCP over HTTP with per-caller identity: each request must carry its own "
+            "Content Server ticket in the %s header. A request without one is refused "
+            "with caller_identity_required; nothing falls back to the process account.",
+            settings.ticket_header,
+        )
+    elif transport != "stdio":
         logger.warning(
             "MCP over HTTP: every session is served as the one configured identity "
             "(%s). There is no per-caller authentication, so anything that can reach "
-            "%s:%s acts as that identity.",
+            "%s:%s acts as that identity. Set CSM_PER_CALLER_IDENTITY=true to make each "
+            "caller authorize as itself.",
             settings.identity.user or settings.username or "the configured account",
             args.host,
             args.port,

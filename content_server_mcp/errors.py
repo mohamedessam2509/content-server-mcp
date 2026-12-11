@@ -221,6 +221,44 @@ class PermissionDenied(ConnectorError):
         )
 
 
+class CallerIdentityRequired(ConnectorError):
+    """Per-caller identity is on and this request supplied no ticket.
+
+    Refusing is the point: the alternative - answering with the process's own
+    credential - is the shared identity that per-caller mode exists to remove.
+    """
+
+    def __init__(self, message: str, hint: str | None = None) -> None:
+        super().__init__(
+            code="caller_identity_required",
+            message=message,
+            hint=hint
+            or "Send the caller's Content Server ticket on each request, or turn "
+            "CSM_PER_CALLER_IDENTITY off to serve one shared identity.",
+            retryable=False,
+        )
+
+
+class MirrorBindingMismatch(ConnectorError):
+    """The mirror database was opened for a different server, root scope or principal.
+
+    A mirror carries ACLs and tombstones for one repository and one principal.
+    Reusing that file against another server - or with another mirrored identity -
+    would evaluate one deployment's cached grants for another, so the store
+    refuses instead of opening it.
+    """
+
+    def __init__(self, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(
+            code="mirror_binding_mismatch",
+            message=message,
+            hint="Point CSM_DB_PATH at a new file (or delete the old one) so this "
+            "deployment gets a mirror of its own.",
+            retryable=False,
+            details=details or {},
+        )
+
+
 class IdentityUnresolved(ConnectorError):
     def __init__(self, message: str) -> None:
         super().__init__(

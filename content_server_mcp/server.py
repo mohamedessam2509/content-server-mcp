@@ -28,6 +28,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from . import __version__
+from .caller import CallerIdentityMiddleware
 from .errors import ConnectorError
 from .service import ConnectorService
 
@@ -59,11 +60,16 @@ rendition list reports. A missing rendition comes back as rendition_missing.
 Check cs_health before reporting "nothing found": a degraded or down connector
 cannot be trusted to answer that question.
 
-This server acts as one process identity. Every session it accepts is that same
-identity with the same Content Server credential, and in mirror mode the same
-mirrored principal - there is no per-caller authentication or binding. It is
-built for a single trusted caller (a private stdio session); do not expose it to
-several callers over a shared HTTP listener. See "Honest limits" in the README.
+By default this server acts as one process identity: every session it accepts is
+that same identity with the same Content Server credential, and in mirror mode the
+same mirrored principal. It is built for a single trusted caller (a private stdio
+session); do not expose it to several callers over a shared HTTP listener. See
+"Honest limits" in the README.
+
+With CSM_PER_CALLER_IDENTITY=true the caller supplies its own Content Server
+ticket in the OTCSTicket header on each request, and every upstream call made
+while handling that request uses it. A request without a ticket is refused with
+caller_identity_required - there is no fallback to the process credential.
 """
 
 
@@ -81,6 +87,11 @@ def build_server(service: ConnectorService) -> MCPServer:
         title="OpenText Content Server",
         version=__version__,
         instructions=INSTRUCTIONS,
+        middleware=(
+            [CallerIdentityMiddleware(service.settings.ticket_header)]
+            if service.settings.per_caller_identity
+            else None
+        ),
     )
 
     @server.custom_route("/health", methods=["GET"])  # type: ignore[untyped-decorator]

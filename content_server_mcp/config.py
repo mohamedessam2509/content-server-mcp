@@ -178,6 +178,8 @@ class Settings:
     otds_client_secret: str | None = None
     ticket_header: str = "OTCSTicket"
 
+    per_caller_identity: bool = False
+
     verify_tls: bool = True
     ca_bundle: str | None = None
     timeout_seconds: float = 30.0
@@ -312,6 +314,10 @@ class Settings:
             otds_client_id=(get("OTDS_CLIENT_ID") or None),
             otds_client_secret=(get("OTDS_CLIENT_SECRET") or None),
             ticket_header=get("TICKET_HEADER", "OTCSTicket") or "OTCSTicket",
+            per_caller_identity=_bool(
+                get("PER_CALLER_IDENTITY", "false") or "false",
+                field_name="CSM_PER_CALLER_IDENTITY",
+            ),
             verify_tls=_bool(get("VERIFY_TLS", "true") or "true", field_name="CSM_VERIFY_TLS"),
             ca_bundle=(get("CA_BUNDLE") or None),
             timeout_seconds=_float(
@@ -393,7 +399,11 @@ class Settings:
 
     def validate(self) -> None:
         """Fail fast on combinations that would silently misbehave."""
-        if self.auth_mode in {"ticket", "basic"} and not (self.username and self.password):
+        if (
+            self.auth_mode in {"ticket", "basic"}
+            and not self.per_caller_identity
+            and not (self.username and self.password)
+        ):
             raise ConfigError(
                 f"CSM_AUTH_MODE={self.auth_mode} needs CSM_USERNAME and CSM_PASSWORD",
                 hint="For a service-to-service setup use CSM_AUTH_MODE=bearer with an OTDS token.",
@@ -415,6 +425,21 @@ class Settings:
                 "CSM_PERMISSION_MODE=mirror needs CSM_IDENTITY_USER",
                 hint="Mirroring evaluates ACLs locally, so it must know whose permissions to "
                 "evaluate. Set CSM_IDENTITY_USER or switch to passthrough.",
+            )
+        if self.per_caller_identity and self.permission_mode == "mirror":
+            raise ConfigError(
+                "CSM_PER_CALLER_IDENTITY cannot be combined with CSM_PERMISSION_MODE=mirror",
+                hint="Per-caller identity authorizes each request as the caller, so Content "
+                "Server enforces access. Mirror mode instead evaluates one named identity's "
+                "ACLs locally; combining them would gate on one identity while the upstream "
+                "call acted as another. Use passthrough for per-caller identity.",
+            )
+        if self.per_caller_identity and self.auth_mode != "ticket":
+            raise ConfigError(
+                "CSM_PER_CALLER_IDENTITY needs CSM_AUTH_MODE=ticket",
+                hint="The caller supplies a Content Server ticket in the "
+                "OTCSTicket header; a username/password, bearer token or OTDS login "
+                "belongs to the process, not to the caller.",
             )
         if self.sync_lag_fail_seconds <= self.sync_lag_warn_seconds:
             raise ConfigError(
@@ -441,6 +466,7 @@ class Settings:
             "otds_client_id": present(self.otds_client_id),
             "otds_client_secret": present(self.otds_client_secret),
             "ticket_header": self.ticket_header,
+            "per_caller_identity": self.per_caller_identity,
             "verify_tls": self.verify_tls,
             "ca_bundle": self.ca_bundle,
             "timeout_seconds": self.timeout_seconds,
