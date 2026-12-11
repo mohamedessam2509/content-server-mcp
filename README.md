@@ -209,9 +209,15 @@ connector usable and the mode that can be wrong, so it is fail-closed:
   rendition (See reveals the item's name, See Contents opens or downloads it);
 - an ACL older than the freshness bound, or one whose age is unknown, is treated
   as stale and **denied**;
+- the freshness bound is a **metadata** bound. `see` may be decided from a mirrored
+  ACL inside `CSM_ACL_MAX_AGE_SECONDS`; anything that hands back bytes - listing or
+  downloading a rendition - is decided on a live ACL read every time, because a
+  revoked grant must not be able to hand out a document for the rest of a window;
 - a stale ACL is re-read from Content Server before it is used, and if that read
   fails the call fails closed rather than reusing the old grant - a revoked grant
   does not survive a failed refresh;
+- an ACL entry is matched by its `right_id` when it carries one, so a name beside a
+  foreign id is not read as a grant for this identity;
 - group membership read at startup is a snapshot: once it is past the freshness
   bound the identity is re-read, and the gate denies if that cannot be done;
 - a tombstoned node's old ACL authorizes nothing;
@@ -220,7 +226,12 @@ connector usable and the mode that can be wrong, so it is fail-closed:
 - `cs_changes` drops change records the identity may not see, and counts them in
   `filtered_out`;
 - in search results, nodes the identity cannot see are dropped silently and
-  counted in `filtered_out`.
+  counted in `filtered_out` - but a node whose ACL **could not be established** is
+  not dropped: the result fails with `permission_unknown` instead, because a short
+  list presented as a complete one hides rows the caller may read;
+- `cs_local_search` applies that gate before it cuts the page, so rows the identity
+  may not see cannot fill the page and hide rows it may; `scanned` says how much of
+  the mirror the answer looked at.
 
 Its real limit: local enforcement is only as fresh as the last sync, and a
 service credential can read everything, so a bug in this layer is a disclosure.
@@ -306,7 +317,15 @@ sequence is reported separately as `global_last_seq`.
 ## Health
 
 `cs_health` (or `content-server-mcp health`, exit code 0/1/2) answers "can this
-connector be trusted right now", with each check judged independently:
+connector be trusted right now", with each check judged independently.
+
+There are two reports, for two audiences. The MCP tool and the `cs://health`
+resource return the **caller-facing** verdict: the status, one line per check, and
+what a caller needs to decide whether to trust a negative answer. The
+**operator** report - probe node identity, mirror counts and cursor, pass records,
+transport metrics, configured identity - is what `content-server-mcp health` prints
+on the operator's own host, and is not reachable from a tool: in a shared deployment
+those facts describe the installation, not the caller's access.
 
 | Check | `down` when |
 | --- | --- |

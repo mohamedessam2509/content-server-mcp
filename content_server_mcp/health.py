@@ -195,6 +195,19 @@ class HealthService:
         }
         return report
 
+    def caller_report(self, *, deep: bool = False) -> dict[str, Any]:
+        """The same verdict, stripped of what describes the deployment.
+
+        A caller needs to know whether to trust a negative answer, so it gets the
+        overall status and one line per check. It does not need - and in a shared
+        deployment must not receive - the probe node's id and name, the mirror's node
+        counts, cursors and pass records, or the transport's request and failure
+        totals: those describe the operator's installation, not the caller's access,
+        and they were handed to any caller that asked. The operator's own report
+        (``check``) is reachable from the CLI, on the operator's host.
+        """
+        return _caller_view(self.check(deep=deep))
+
     def readiness(self) -> dict[str, Any]:
         """Whether this connector can serve trustworthy answers right now.
 
@@ -388,6 +401,87 @@ class HealthService:
             detail=f"version listing returned {len(versions)} entries",
             data={"version_count": len(versions)},
         )
+
+
+CALLER_DIAGNOSTICS_NOTE = (
+    "operator diagnostics (probe node, mirror counts and cursor, pass records, "
+    "transport metrics) are not part of this report; the operator reads them with "
+    "`content-server-mcp health`"
+)
+
+
+def _caller_view(report: dict[str, Any]) -> dict[str, Any]:
+    """What a caller may see of a health report: the verdict and one line per check."""
+    return {
+        "status": report["status"],
+        "exit_code": report["exit_code"],
+        "connector_version": report["connector_version"],
+        "checked_at": report["checked_at"],
+        "checks": [
+            {
+                "name": check["name"],
+                "status": check["status"],
+                "detail": _caller_detail(check),
+            }
+            for check in report["checks"]
+        ],
+        "connector": {
+            "permission_mode": report["connector"]["permission_mode"],
+            "read_only": report["connector"]["read_only"],
+            "per_caller_identity": bool(report["connector"].get("per_caller_identity", False)),
+        },
+        "diagnostics": CALLER_DIAGNOSTICS_NOTE,
+    }
+
+
+def _caller_detail(check: dict[str, Any]) -> str:
+    """One check, described without naming the deployment's internals."""
+    name = check["name"]
+    status = check["status"]
+    data = check.get("data") or {}
+    if name == "upstream":
+        if status == OK:
+            return "upstream reachable"
+        return f"upstream unreachable ({check['detail'].split(':')[0].strip()})"
+    if name == "auth":
+        if status == OK:
+            return "authentication accepted"
+        if status == UNKNOWN:
+            return "not determined: upstream is unreachable"
+        return f"authentication not accepted ({check['detail'].split(':')[0].strip()})"
+    if name == "sync_lag":
+        lag = data.get("lag_seconds")
+        if lag is None:
+            return "no completed sync pass yet; the mirror is empty and answers will be missing"
+        if status == DOWN:
+            return f"mirror is {int(float(lag))}s stale, past the freshness limit"
+        if status == DEGRADED:
+            return f"mirror is {int(float(lag))}s stale, past the freshness warning"
+        return f"mirror is {int(float(lag))}s stale"
+    if name == "sync_roots":
+        if status == OK:
+            return "every configured sync root is reading normally"
+        return (
+            "some configured sync roots keep failing, so the mirror is stale for them; "
+            "the operator needs to reconcile them"
+        )
+    if name == "mirror":
+        if data.get("per_caller_identity"):
+            return "not used in per-caller mode: every read is live and authorized as the caller"
+        if status == OK:
+            return "the mirror has content and the last pass completed"
+        if check.get("detail", "").startswith("the last sync pass did not complete"):
+            return "the last sync pass did not complete; deletions may not have propagated"
+        return "mirror holds no live nodes; cs_local_search will return nothing"
+    if name == "upstream_errors":
+        if status == OK:
+            return "upstream error rate is normal"
+        return "upstream requests are failing; answers may be missing"
+    if name == "deep_read":
+        if status == OK:
+            return "a version listing succeeded"
+        return f"version listing failed ({check['detail'].split(':')[0].strip()})"
+    return str(check["detail"])
 
 
 def _overall(checks: list[Check]) -> str:

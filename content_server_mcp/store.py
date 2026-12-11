@@ -535,17 +535,29 @@ class Store:
         }
 
     def local_search(
-        self, query: str, *, limit: int = 25, include_deleted: bool = False
+        self,
+        query: str,
+        *,
+        limit: int = 25,
+        offset: int = 0,
+        include_deleted: bool = False,
     ) -> tuple[NodeRow, ...]:
-        """Search mirrored metadata. FTS5 when available, LIKE as a fallback."""
+        """Search mirrored metadata. FTS5 when available, LIKE as a fallback.
+
+        ``offset`` lets a caller walk past rows it will not show. The permission gate
+        has to run before a page is cut, so a caller that may not see the first rows
+        of a match set needs the next ones rather than an empty answer.
+        """
         limit = max(1, min(limit, 200))
+        offset = max(0, offset)
         deleted_clause = "" if include_deleted else " AND n.deleted=0"
         if not query.strip():
             # An empty query means "everything mirrored", which is what an agent
             # asking "what do we have" is actually asking.
             rows = self._conn.execute(
-                f"SELECT n.* FROM nodes n WHERE 1=1{deleted_clause} ORDER BY n.name LIMIT ?",
-                (limit,),
+                f"SELECT n.* FROM nodes n WHERE 1=1{deleted_clause} "
+                "ORDER BY n.name, n.id LIMIT ? OFFSET ?",
+                (limit, offset),
             ).fetchall()
             return tuple(_row_to_node_row(row) for row in rows)
         if self.fts_available:
@@ -553,8 +565,8 @@ class Store:
                 rows = self._conn.execute(
                     "SELECT n.* FROM nodes_fts f JOIN nodes n ON n.id=f.rowid "
                     f"WHERE nodes_fts MATCH ?{deleted_clause} "
-                    "ORDER BY bm25(nodes_fts) LIMIT ?",
-                    (_fts_query(query), limit),
+                    "ORDER BY bm25(nodes_fts), n.id LIMIT ? OFFSET ?",
+                    (_fts_query(query), limit, offset),
                 ).fetchall()
                 return tuple(_row_to_node_row(row) for row in rows)
             except sqlite3.OperationalError:
@@ -562,8 +574,8 @@ class Store:
         pattern = f"%{query}%"
         rows = self._conn.execute(
             "SELECT n.* FROM nodes n WHERE (n.name LIKE ? OR n.description LIKE ? "
-            f"OR n.owner LIKE ?){deleted_clause} ORDER BY n.name LIMIT ?",
-            (pattern, pattern, pattern, limit),
+            f"OR n.owner LIKE ?){deleted_clause} ORDER BY n.name, n.id LIMIT ? OFFSET ?",
+            (pattern, pattern, pattern, limit, offset),
         ).fetchall()
         return tuple(_row_to_node_row(row) for row in rows)
 

@@ -176,7 +176,10 @@ def cmd_health(args: argparse.Namespace) -> int:
     _configure_logging(settings.log_level)
     service = ConnectorService.from_settings(settings)
     try:
-        report = service.health_check(deep=args.deep)["health"]
+        # The CLI runs on the operator's own host, as the operator's identity: this is
+        # where the full diagnostic report belongs. The MCP tool and resource expose
+        # only the caller-facing verdict.
+        report = service.health_check(deep=args.deep, operator=True)["health"]
         _emit(report)
         return int(report["exit_code"])
     finally:
@@ -200,7 +203,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             report["ok"] = False
             report["whoami_error"] = exc.to_dict()
         report["sync"] = service.sync_status()["sync"]
-        report["health"] = service.health_check()["health"]["status"]
+        report["health"] = service.health_check(operator=True)["health"]["status"]
     finally:
         service.close()
     _emit(report)

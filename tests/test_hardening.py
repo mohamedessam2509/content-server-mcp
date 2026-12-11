@@ -546,9 +546,13 @@ def test_a_persistently_failing_root_is_visible_and_recoverable(
 
     status = service.sync.status()
     assert [item["root"] for item in status["stalled_roots"]] == [ROOT]
+    # The verdict reaches the caller; the named root is operator diagnostics.
     checks = {check["name"]: check for check in service.health_check()["health"]["checks"]}
     assert checks["sync_roots"]["status"] == "degraded"
-    assert str(ROOT) in checks["sync_roots"]["detail"]
+    operator = {
+        check["name"]: check for check in service.health_check(operator=True)["health"]["checks"]
+    }
+    assert str(ROOT) in operator["sync_roots"]["detail"]
 
     monkeypatch.undo()
     requested = service.sync.request_reconciliation(reason="test")

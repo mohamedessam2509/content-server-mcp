@@ -32,6 +32,16 @@ Rules this module enforces, in order:
    downloads an item. Those are Content Server's own two-level visibility rule.
 4. When an ACL is stale (older than the configured freshness bound) the entry is
    treated as unknown and denied. A stale mirror must fail closed, not open.
+5. The freshness bound is a *metadata* bound, not a content one. ``see`` may be
+   decided from a mirrored ACL inside the bound, because knowing an item exists is
+   the weaker right and the bound is the operator's stated tolerance. Anything that
+   hands back bytes - a rendition list, a rendition download - is decided on a live
+   ACL read every time (``CSM_ACL_MAX_AGE_SECONDS`` does not apply to it): a revoked
+   grant must not be able to hand out a document for the rest of a window, and the
+   cost of the extra read is one upstream call per content request, not per row.
+6. An entry is matched by ``right_id`` when it carries one. A name beside a foreign
+   id is decoration, not a grant: letting a name override the id would let one entry
+   grant a member it does not name.
 """
 
 from __future__ import annotations
@@ -65,12 +75,28 @@ ACL_KINDS = {"owner", "group", "public", "custom"}
 
 @dataclass(frozen=True)
 class Decision:
+    """One identity's answer for one node.
+
+    ``known`` says whether the answer was established or is a fail-closed default.
+    A denial made from a fresh ACL is a fact (``known=True``); a denial made because
+    the ACL could not be read, could not be dated, or was not mirrored at all is the
+    connector saying "I do not know" (``known=False``). Single-node reads treat both
+    as closed - that is what fail-closed means - while a result set must not: a
+    partial list presented as a complete one is a false negative.
+    """
+
     allowed: bool
     reason: str
     matched: tuple[str, ...] = ()
+    known: bool = True
 
     def to_dict(self) -> dict[str, object]:
-        return {"allowed": self.allowed, "reason": self.reason, "matched": list(self.matched)}
+        return {
+            "allowed": self.allowed,
+            "reason": self.reason,
+            "matched": list(self.matched),
+            "known": self.known,
+        }
 
 
 class PermissionMirror:
@@ -117,11 +143,7 @@ class PermissionMirror:
 
     def subjects(self) -> tuple[str, ...]:
         """The names an ACL entry can match for this identity."""
-        if not self.identity.user:
-            return ()
-        names = [self.identity.user.lower()]
-        names.extend(group.lower() for group in self.identity.groups)
-        return tuple(dict.fromkeys(names))
+        return subjects_of(self.identity)
 
     def subject_ids(self) -> frozenset[int]:
         """The member ids an ACL entry can match for this identity.
@@ -129,11 +151,7 @@ class PermissionMirror:
         This is the primary key in 26.4: ``right_id`` is what the permissions
         call returns, and there is no name beside it.
         """
-        ids: set[int] = set()
-        if self.identity.user_id is not None:
-            ids.add(self.identity.user_id)
-        ids.update(self.identity.group_ids)
-        return frozenset(ids)
+        return subject_ids_of(self.identity)
 
     # ---- identity freshness -------------------------------------------
 
@@ -168,15 +186,7 @@ class PermissionMirror:
         subject_ids = self.subject_ids()
         rights: set[str] = set()
         for entry in entries:
-            kind = entry.kind.lower()
-            name = entry.name.lower()
-            if kind in PUBLIC_KINDS or name in PUBLIC_KINDS:
-                rights.update(right.lower() for right in entry.rights)
-                continue
-            if entry.right_id is not None and entry.right_id in subject_ids:
-                rights.update(right.lower() for right in entry.rights)
-                continue
-            if name in subjects:
+            if _entry_applies(entry, subjects, subject_ids):
                 rights.update(right.lower() for right in entry.rights)
         return frozenset(rights)
 
@@ -205,6 +215,10 @@ class PermissionMirror:
         guard real reads pass it: an ACL whose age cannot be computed is not a
         fresh ACL, and treating "no timestamp" as "just synced" is how a revoked
         grant outlives its revocation.
+
+        A decision that came from a stale, undated or missing ACL is returned as a
+        closed *unknown* (``known=False``) rather than a closed fact, so a result set
+        can tell "not allowed" from "not established".
         """
         if not self.enabled:
             return Decision(allowed=True, reason="passthrough mode: upstream enforces access")
@@ -219,6 +233,7 @@ class PermissionMirror:
                         "the mirrored ACL's age is unknown, so its freshness cannot be "
                         "established; failing closed"
                     ),
+                    known=False,
                 )
         elif acl_age_seconds > self.acl_max_age_seconds:
             return Decision(
@@ -227,6 +242,7 @@ class PermissionMirror:
                     f"mirrored ACL is {int(acl_age_seconds)}s old, above the "
                     f"{self.acl_max_age_seconds}s freshness bound; failing closed"
                 ),
+                known=False,
             )
 
         entries = tuple(entries)
@@ -234,6 +250,7 @@ class PermissionMirror:
             return Decision(
                 allowed=False,
                 reason="no ACL entries are mirrored for this node; treating as deny",
+                known=False,
             )
         rights = self.rights_for(entries)
         if require not in rights:
@@ -341,15 +358,25 @@ def entries_for_identity(
         return ()
     subjects = set(subjects_of(identity))
     subject_ids = subject_ids_of(identity)
-    kept: list[PermissionEntry] = []
-    for entry in entries:
-        kind = entry.kind.lower()
-        name = entry.name.lower()
-        public = kind in PUBLIC_KINDS or name in PUBLIC_KINDS
-        by_id = entry.right_id is not None and entry.right_id in subject_ids
-        if public or by_id or name in subjects:
-            kept.append(entry)
-    return tuple(kept)
+    return tuple(entry for entry in entries if _entry_applies(entry, subjects, subject_ids))
+
+
+def _entry_applies(entry: PermissionEntry, subjects: set[str], subject_ids: frozenset[int]) -> bool:
+    """Whether one ACL entry grants something to this identity (or to everyone).
+
+    The id decides when there is one. 26.4 answers with ``right_id`` and no name, so
+    the id is the member; a name that arrives beside a *different* id belongs to some
+    other member and must not be read as a grant for this identity. A name is only
+    consulted for an entry that carries no id at all, which is what an expanded or
+    operator-supplied ACL looks like.
+    """
+    kind = entry.kind.lower()
+    if kind in PUBLIC_KINDS:
+        return True
+    if entry.right_id is not None:
+        return entry.right_id in subject_ids
+    name = entry.name.lower()
+    return name in PUBLIC_KINDS or name in subjects
 
 
 def acl_age_seconds(synced_at: str | None, *, now: datetime | None = None) -> float | None:

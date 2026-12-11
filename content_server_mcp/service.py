@@ -31,6 +31,7 @@ from .errors import (
     CapabilityUnsupported,
     ConnectorError,
     PermissionDenied,
+    PermissionUnknown,
     RenditionMissing,
 )
 from .health import HealthService
@@ -47,6 +48,12 @@ logger = logging.getLogger(__name__)
 # is memory a caller controls. A lock in use is never dropped; idle ones are evicted
 # once the registry passes this size.
 REFRESH_LOCK_CAP = 256
+
+# How much of the mirror one local search may scan while it filters. The gate runs
+# before the page is cut, so a search can read past rows the identity may not see;
+# this bounds that work rather than letting a sparse query walk the whole mirror.
+LOCAL_SEARCH_SCAN_LIMIT = 2000
+LOCAL_SEARCH_CHUNK = 100
 
 
 @dataclass
@@ -166,21 +173,26 @@ class ConnectorService:
 
     # ---- permission gate ----------------------------------------------
 
-    def _acl_for(self, node_id: int) -> tuple[Sequence[Any], float | None]:
-        """The ACL to evaluate for a node, read now when the mirror's copy is old.
+    def _acl_for(self, node_id: int, *, require: str = SEE) -> tuple[Sequence[Any], float | None]:
+        """The ACL to evaluate for a node, read now when the mirror's copy is not enough.
 
-        Three rules, and the third is the one that keeps a revoked grant from
-        outliving its revocation:
+        Four rules, and the last two are what keep a revoked grant from outliving its
+        revocation:
 
         * a tombstoned node has no live ACL. The ACL it had before it was deleted
           describes a document that no longer exists, so it authorizes nothing.
-        * a mirrored ACL is used only while it is inside the freshness bound and
-          its age is actually known. An ACL with no timestamp has no freshness to
-          report, and "unknown" is not "fresh".
-        * once the copy is stale or undated, the server is asked again. If that
-          read fails, the old copy is not used as a fallback: the call fails
-          closed, because a failed refresh cannot establish that access still
-          exists.
+        * a mirrored ACL is used for ``see`` only while it is inside the freshness
+          bound and its age is actually known. An ACL with no timestamp has no
+          freshness to report, and "unknown" is not "fresh".
+        * **a content read is decided live.** ``see_contents`` is the right that opens
+          or downloads an item, and a mirrored copy is trusted for up to the freshness
+          window - so for that right the window is zero and the ACL is read from the
+          server every time. The bound is a metadata tolerance, not a licence to hand
+          out bytes after a revocation.
+        * once the copy is stale, undated, or not usable for the right being decided,
+          the server is asked again. If that read fails, the old copy is not used as a
+          fallback: the call fails closed, because a failed refresh cannot establish
+          that access still exists.
         """
         row = self.store.get_node(node_id, include_deleted=True)
         if row is not None and row.deleted:
@@ -191,11 +203,18 @@ class ConnectorService:
             )
         entries, synced_at = self.store.get_acl(node_id)
         age = acl_age_seconds(synced_at)
-        if entries and age is not None and age <= self.mirror.acl_max_age_seconds:
+        if (
+            require != SEE_CONTENTS
+            and entries
+            and age is not None
+            and age <= self.mirror.acl_max_age_seconds
+        ):
             return entries, age
-        return self._refresh_acl(node_id, entries)
+        return self._refresh_acl(node_id, entries, require=require)
 
-    def _refresh_acl(self, node_id: int, entries: Sequence[Any]) -> tuple[Sequence[Any], float]:
+    def _refresh_acl(
+        self, node_id: int, entries: Sequence[Any], *, require: str = SEE
+    ) -> tuple[Sequence[Any], float]:
         """Read one ACL upstream, coalescing concurrent callers.
 
         Three limits, all of them about a caller's ability to spend the server's
@@ -220,21 +239,28 @@ class ConnectorService:
         over its cap, and a cooldown record is dropped when it expires.
         """
         with self._node_refresh(node_id):
-            # Another caller may have refreshed it while this one waited.
+            # Another caller may have refreshed it while this one waited - which is
+            # only an answer for a metadata read: a content read is decided on a read
+            # taken for it, not on one that happened while it queued.
             entries_now, synced_now = self.store.get_acl(node_id)
             age_now = acl_age_seconds(synced_now)
-            if entries_now and age_now is not None and age_now <= self.mirror.acl_max_age_seconds:
+            if (
+                require != SEE_CONTENTS
+                and entries_now
+                and age_now is not None
+                and age_now <= self.mirror.acl_max_age_seconds
+            ):
                 return entries_now, age_now
             cooling = self._cooldown_remaining(node_id)
             if cooling is not None:
-                raise PermissionDenied(
+                raise PermissionUnknown(
                     f"the mirrored ACL for node {node_id} is past its freshness bound and its "
                     f"last refresh failed; failing closed for another {cooling:.1f}s instead of "
                     "asking again",
                     node_id=node_id,
                 )
             if not self._spend_refresh_budget():
-                raise PermissionDenied(
+                raise PermissionUnknown(
                     f"the ACL refresh budget of {self.settings.acl_refresh_budget_per_minute} "
                     f"upstream reads per minute is spent, so node {node_id} cannot be "
                     "re-authorized right now; failing closed",
@@ -245,13 +271,13 @@ class ConnectorService:
             except ConnectorError as exc:
                 self._record_refresh_failure(node_id, exc.code)
                 if entries:
-                    raise PermissionDenied(
+                    raise PermissionUnknown(
                         f"the mirrored ACL for node {node_id} is past its freshness bound and the "
                         f"refresh failed ({exc.code}); failing closed rather than reusing an old "
                         "grant",
                         node_id=node_id,
                     ) from exc
-                raise PermissionDenied(
+                raise PermissionUnknown(
                     f"no mirrored ACL for node {node_id} and the upstream read failed "
                     f"({exc.code}); failing closed",
                     node_id=node_id,
@@ -354,7 +380,7 @@ class ConnectorService:
         current = self.mirror.identity
         resolved, problem = _resolve_groups(self.client, current, refresh=True)
         if resolved is None:
-            raise PermissionDenied(
+            raise PermissionUnknown(
                 "the mirrored identity's group membership could not be refreshed after "
                 f"{int(self.mirror.identity_age_seconds())}s; failing closed ({problem})",
             )
@@ -379,7 +405,7 @@ class ConnectorService:
         if not self.mirror.enabled:
             return
         self._refresh_identity_if_stale()
-        entries, age = self._acl_for(node_id)
+        entries, age = self._acl_for(node_id, require=require)
         self.mirror.require(
             entries,
             require=require,
@@ -389,16 +415,49 @@ class ConnectorService:
         )
 
     def _filter(self, nodes: Sequence[Node], *, require: str = SEE) -> tuple[Node, ...]:
-        """Apply the mirror to a result set (mirror mode only)."""
+        """Apply the mirror to a result set (mirror mode only).
+
+        A row the identity may not see is dropped, which is right: Content Server
+        filtered the page for the service account and this is the local pass that
+        removes what the mirrored identity may not see. A row whose ACL could not be
+        established is **not** dropped - it ends the result instead. Dropping it
+        returned a short list that looked complete, so a document the caller may read
+        went missing behind rows it may not, and the caller had no way to tell. An
+        explicit ``permission_unknown`` is the honest answer to "I did not look".
+        """
         if not self.mirror.enabled:
             return tuple(nodes)
         kept: list[Node] = []
+        undetermined: list[int] = []
         for node in nodes:
             try:
-                self._gate(node.id, require=require)
-            except PermissionDenied:
+                self._refresh_identity_if_stale()
+                entries, age = self._acl_for(node.id, require=require)
+            except PermissionUnknown:
+                undetermined.append(node.id)
                 continue
-            kept.append(node)
+            except PermissionDenied:
+                # A tombstoned row, or a group snapshot that cannot be refreshed:
+                # closed, and closed rows are simply not shown.
+                continue
+            decision = self.mirror.decide(
+                entries, require=require, acl_age_seconds=age, freshness_required=True
+            )
+            if not decision.known:
+                undetermined.append(node.id)
+                continue
+            if decision.allowed:
+                kept.append(node)
+            else:
+                logger.debug("filtered node %s: %s", node.id, decision.reason)
+        if undetermined:
+            sample = ", ".join(str(node_id) for node_id in undetermined[:5])
+            raise PermissionUnknown(
+                f"{len(undetermined)} of {len(nodes)} result rows could not be authorized "
+                f"(node {sample}{'...' if len(undetermined) > 5 else ''}), so this page cannot "
+                "be presented as a complete list",
+                node_id=undetermined[0],
+            )
         return tuple(kept)
 
     # ---- tools --------------------------------------------------------
@@ -656,7 +715,7 @@ class ConnectorService:
     def _holds(self, node_id: int, right: str) -> bool:
         """Whether the acting identity holds ``right``, without raising."""
         try:
-            entries, age = self._acl_for(node_id)
+            entries, age = self._acl_for(node_id, require=right)
             self.mirror.require(entries, require=right, acl_age_seconds=age, node_id=node_id)
         except PermissionDenied:
             return False
@@ -680,16 +739,23 @@ class ConnectorService:
             "base_url": self.settings.base_url,
         }
 
-    def health_check(self, *, deep: bool = False) -> dict[str, Any]:
+    def health_check(self, *, deep: bool = False, operator: bool = False) -> dict[str, Any]:
         """The health report, with ``ok`` meaning what it says.
 
         ``ok`` used to be "not down", so a degraded connector - stale mirror, failed
         sync pass, throttled upstream - answered ``ok: true`` and an agent that
         branched on it would treat a stale answer as a current one. It is now true
         only when every check passed.
+
+        Two audiences, two reports. A caller gets the verdict and why - what it needs
+        to decide whether to trust a negative answer - and not the operator's
+        diagnostics: the probe node's identity, mirror counts and cursors, and
+        transport metrics describe the deployment, not the caller's access.
+        ``operator=True`` is for the CLI, which runs on the operator's own host; it is
+        not reachable from an MCP tool.
         """
         self._require_caller()
-        report = self.health.check(deep=deep)
+        report = self.health.check(deep=deep) if operator else self.health.caller_report(deep=deep)
         return {"ok": report["status"] == "ok", "health": report}
 
     def readiness(self) -> dict[str, Any]:
@@ -717,27 +783,72 @@ class ConnectorService:
         return {"ok": stats.complete, "pass": stats.to_dict(), "sync": self.sync.status()}
 
     def local_search(self, query: str, *, limit: int = 25) -> dict[str, Any]:
+        """Search the mirror, applying the gate *before* the page is cut.
+
+        The limit used to be applied by the store, and the permission filter ran
+        afterwards on that page - so rows the identity may not see could occupy the
+        whole page and hide rows it may, and the caller was told there was nothing
+        else. The gate now runs first, page by page, and the search stops when it has
+        ``limit`` rows it may show.
+
+        A row whose ACL cannot be established ends the search with
+        ``permission_unknown`` instead of being skipped: skipping it is what made a
+        partial answer look like the whole one.
+        """
         self._require_caller()
         self._cached_surface("cs_local_search")
-        rows = self.store.local_search(query, limit=limit)
+        if not self.mirror.enabled:
+            rows = self.store.local_search(query, limit=limit)
+            return {
+                "ok": True,
+                "nodes": [row.node.to_dict() for row in rows],
+                "count": len(rows),
+                "source": "mirror",
+                "mirror_lag_seconds": self.sync.status().get("lag_seconds"),
+            }
+
         visible: list[dict[str, Any]] = []
-        for row in rows:
-            if self.mirror.enabled:
+        scanned = 0
+        undetermined = 0
+        exhausted = False
+        chunk = max(1, min(limit, LOCAL_SEARCH_CHUNK))
+        offset = 0
+        while len(visible) < limit:
+            rows = self.store.local_search(query, limit=chunk, offset=offset)
+            if not rows:
+                exhausted = True
+                break
+            scanned += len(rows)
+            offset += len(rows)
+            for row in rows:
                 decision = self.mirror.decide(
                     row.acl,
                     require=SEE,
                     acl_age_seconds=acl_age_seconds(row.acl_synced_at),
                     freshness_required=True,
                 )
-                if not decision.allowed:
+                if not decision.known:
+                    undetermined += 1
                     continue
-            visible.append(row.node.to_dict())
+                if decision.allowed:
+                    visible.append(row.node.to_dict())
+                    if len(visible) >= limit:
+                        break
+            if scanned >= LOCAL_SEARCH_SCAN_LIMIT:
+                break
+        if undetermined:
+            raise PermissionUnknown(
+                f"{undetermined} of {scanned} mirrored rows could not be authorized from "
+                "their ACL, so this search cannot be presented as a complete answer",
+            )
         return {
             "ok": True,
             "nodes": visible,
             "count": len(visible),
             "source": "mirror",
             "mirror_lag_seconds": self.sync.status().get("lag_seconds"),
+            "scanned": scanned,
+            "has_more": not exhausted and len(visible) >= limit,
         }
 
     def changes(self, *, since_seq: int = 0, limit: int = 100) -> dict[str, Any]:

@@ -222,6 +222,35 @@ class PermissionDenied(ConnectorError):
         )
 
 
+class PermissionUnknown(PermissionDenied):
+    """The connector could not establish the ACL, so "may not" is not the answer.
+
+    A refresh that failed, a spent refresh budget, a cooldown that is still running
+    and a mirrored ACL whose age cannot be established all leave the same state: the
+    connector does not know what this identity may see. That is a different answer
+    from a denial. A denial is a fact about the ACL; an unknown one is a fact about
+    the connector, and a search that turned the second into "no rows" told the caller
+    the repository was empty when it had not looked.
+
+    It subclasses :class:`PermissionDenied` so a caller that only knows "closed" still
+    sees a closed answer; the distinct code is what lets a result set refuse to be a
+    partial one.
+    """
+
+    def __init__(self, message: str, node_id: int | None = None) -> None:
+        ConnectorError.__init__(
+            self,
+            code="permission_unknown",
+            message=message,
+            hint="The connector could not establish this node's permissions, so it cannot "
+            "say whether the acting identity may see it. This is not a denial. Retry "
+            "when Content Server answers again, or ask the live tools (cs_search), which "
+            "have Content Server filter as the caller.",
+            retryable=True,
+            details={"node_id": node_id} if node_id is not None else {},
+        )
+
+
 class CallerIdentityRequired(ConnectorError):
     """Per-caller identity is on and this request supplied no ticket.
 
